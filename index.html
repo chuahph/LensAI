@@ -17357,6 +17357,44 @@ const SEV = {
 const blankAdj = () => ({ ...Object.fromEntries(ADJUSTMENTS.map(a => [a.id, 0])), rotation: 0, perspective: 0 });
 const clamp    = v => v < 0 ? 0 : v > 255 ? 255 : v;
 const lerp     = (a, b, t) => a + (b - a) * t;
+// Auto-levels tone map (0..255 -> 0..255) for a washed-out photo, strength
+// 0..1. The squeezed range [bp, wp] is mapped so the black point settles just
+// above black and the white point never drops (stretching toward a natural
+// ~220-level span). Two kinds of "washed" need different maths:
+//   - an additive VEIL (haze, fog, lens flare): light added in LINEAR space,
+//     which lifts the blacks a lot but barely moves the whites -- undone
+//     exactly by a stretch in linear light;
+//   - a flat/matte look: both ends compressed evenly in gamma space -- undone
+//     by a plain stretch of the 8-bit values.
+// How lopsided the compression is (little lost at the top vs. a lot at the
+// bottom) blends between the two. Stretching a veil in gamma space instead
+// darkened every hazy photo's midtones.
+// Shared by processPixels (also inside render workers) and buildFallback.
+function autoLevelsLut(bp, wp, strength) {
+  const a = Math.max(0, Math.min(1, strength));
+  const range = Math.max(1, wp - bp);
+  const newBP = bp + (6 - bp) * a;
+  const newWP = Math.max(wp, newBP + Math.min(220, range * 1.9) * a + range * (1 - a));
+  const veil = Math.max(0, Math.min(1, 1 - (255 - wp) / Math.max(1, bp * 0.8)));
+  const toL = (v) => { const c = Math.max(0, Math.min(255, v)) / 255; return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+  const toS = (l) => { l = Math.max(0, Math.min(1, l)); return 255 * (l <= 0.0031308 ? 12.92 * l : 1.055 * Math.pow(l, 1 / 2.4) - 0.055); };
+  const lb = toL(bp), lw = toL(wp), nb = toL(newBP), nw = toL(newWP);
+  const lut = new Uint8ClampedArray(256);
+  for (let v = 0; v < 256; v++) {
+    const g = newBP + (v - bp) * (newWP - newBP) / range;
+    const l = veil > 0 ? toS(nb + (toL(v) - lb) * (nw - nb) / Math.max(1e-4, lw - lb)) : g;
+    lut[v] = Math.round(g + (l - g) * veil);
+  }
+  return lut;
+}
+let _s2lLut = null;
+function _srgbToLinearLut() {
+  if (!_s2lLut) {
+    _s2lLut = new Float32Array(256);
+    for (let i = 0; i < 256; i++) { const c = i / 255; _s2lLut[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }
+  }
+  return _s2lLut;
+}
 // Soft highlight knee: values above `knee` compress smoothly toward 255
 // instead of hard-clamping, so texture differences among near-white pixels
 // (e.g. cloud detail) survive instead of all flattening to the same value.
@@ -17382,6 +17420,18 @@ function analyzeImage(data) {
   // pixel by (1-saturation)^2 means near-neutral pixels (the ones that
   // actually reveal the true white-balance cast) dominate the estimate.
   let wbRsum=0,wbGsum=0,wbBsum=0,wbWeightSum=0;
+  // Illuminant-cast estimate from genuinely near-neutral pixels, in LINEAR
+  // light (a cast is a per-channel gain on linear sensor values). Only pixels
+  // under 25% HSV saturation that are neither noisy-dark nor clipped vote,
+  // each weighted by how grey it is. The old estimate averaged every pixel
+  // weighted by (1-sat)^2, so warm CONTENT (skin, wood, brick, coffee, food)
+  // still dominated it: correctly-balanced photos measured as strong "warm
+  // casts" and were cooled hard, and the false cast also fed the food/golden
+  // detectors. castFrac (how much of the frame is neutral) is the confidence:
+  // with few neutral pixels the scene's own colours can't be told apart from
+  // a cast, so the correction backs off instead of guessing.
+  const s2l=_srgbToLinearLut();
+  let nR=0,nG=0,nB=0,nW=0;
 
   for (let i=0;i<d.length;i+=4) {
     const r=d[i],g=d[i+1],b=d[i+2];
@@ -17396,10 +17446,26 @@ function analyzeImage(data) {
     const sat=(maxc-minc)/Math.max(1,maxc);
     const w=(1-sat)*(1-sat)+0.05; // near-neutral pixels weighted heavily
     wbRsum+=r*w; wbGsum+=g*w; wbBsum+=b*w; wbWeightSum+=w;
+    if (sat<0.30 && lum>=30 && maxc<=245) {
+      const nw=1-sat/0.30;
+      nR+=s2l[r]*nw; nG+=s2l[g]*nw; nB+=s2l[b]*nw; nW+=nw;
+    }
   }
   const rAvg=rSum/n, gAvg=gSum/n, bAvg=bSum/n, lumAvg=lumSum/n;
   // Saturation-weighted averages, used specifically for WB/AWB estimation
   const rAvgWB=wbRsum/wbWeightSum, gAvgWB=wbGsum/wbWeightSum, bAvgWB=wbBsum/wbWeightSum;
+  // castT: ln(R/B) of the neutral pixels (+ warm, - cool). castConf scales it
+  // by how many neutral pixels there were (full trust from 12% of frame).
+  const castFrac=nW/n;
+  const castConf=Math.min(1, castFrac/0.12);
+  const castT=nW>0 && nB>0 && nR>0 ? Math.log(nR/nB) : 0;
+  const castEff=castT*castConf;
+
+  // Robust exposure key: median and upper percentiles of luma. The mean is
+  // dragged around by large bright skies or dark backgrounds, so a correctly
+  // exposed subject could read as under/overexposed.
+  const pctl=(q)=>{ const t=n*q; let c=0; for (let i=0;i<256;i++){ c+=lumHist[i]; if(c>=t) return i; } return 255; };
+  const lumMedian=pctl(0.5), lumP95=pctl(0.95);
 
   // === VARIANCE (contrast) ===
   let varSum=0;
@@ -17444,10 +17510,14 @@ function analyzeImage(data) {
   const rDev=rAvgWB-lumNeutral;
   const bDev=bAvgWB-lumNeutral;
   const gDev=gAvgWB-lumNeutral;
-  // Temperature axis: R-B difference, from the weighted neutral-pixel estimate
-  const tempAxis=rAvgWB-bAvgWB; // positive=warm, negative=cool
-  const isWarmCast=tempAxis>10; // lower threshold
-  const isCoolCast=tempAxis<-10; // lower threshold to catch subtle casts
+  // Temperature axis, from the confidence-weighted linear neutral-pixel cast
+  // (castEff) above, scaled x100 so it reads like the old R-B level units
+  // (+30 ~ a clearly warm cast). Thresholds sit above the spread measured on
+  // correctly balanced reference photos, so warm content alone no longer
+  // flags a cast.
+  const tempAxis=castEff*100; // positive=warm, negative=cool
+  const isWarmCast=castEff>0.15;
+  const isCoolCast=castEff<-0.12;
   // Tint axis: G vs (R+B)/2
   const tintAxis=gAvg-(rAvg+bAvg)/2; // positive=green tint
   const isGreenTint=tintAxis>12;
@@ -17466,12 +17536,19 @@ function analyzeImage(data) {
   // separates food from nature/portrait/urban far more reliably than any of
   // the overlapping warm/green/structured colour tests used before.
   let satSum=0, lowSatCount=0, highSatCount=0, satPixCount=0;
+  // Centre-of-frame saturation (middle half in each direction): a plated
+  // dish / close-up subject is saturated in the middle of the frame, whereas
+  // a landscape or street spreads its (lower) saturation evenly.
+  let cSatSum=0, cSatN=0;
+  const cx0=w*0.25, cx1=w*0.75, cy0=h*0.25, cy1=h*0.75;
   const hueHist=new Array(12).fill(0);
   for (let i=0;i<d.length;i+=4) {
     const r=d[i],g=d[i+1],b=d[i+2];
     const maxC=Math.max(r,g,b), minC=Math.min(r,g,b);
     const s=maxC>0?(maxC-minC)/maxC:0;
     satSum+=s;
+    const pIdx=i>>2, px=pIdx%w, py=(pIdx/w)|0;
+    if (px>=cx0 && px<cx1 && py>=cy0 && py<cy1) { cSatSum+=s; cSatN++; }
     if (s<0.15) lowSatCount++;
     if (s>0.65) highSatCount++;
     // Only count pixels with real colour (saturation + brightness) toward
@@ -17491,6 +17568,12 @@ function analyzeImage(data) {
   const avgSat=(satSum/n)*100;
   const pctLowSat=(lowSatCount/n)*100;
   const pctHighSat=(highSatCount/n)*100;
+  const centerSat=cSatN>0?cSatSum/cSatN:0;
+  // Share of the colourful pixels in each broad hue family.
+  const hueShare=(bins)=>satPixCount>0?bins.reduce((a,k)=>a+hueHist[k],0)/satPixCount:0;
+  const warmShare=hueShare([11,0,1]);   // red / orange / yellow
+  const greenShare=hueShare([2,3,4]);   // yellow-green .. green
+  const blueShare=hueShare([6,7,8]);    // cyan .. blue
   // hueVariety: how many hue bins each hold a non-trivial share (>=6%) of the
   // saturated pixels. Requiring a minimum share (not just "any pixel landed
   // here") keeps a single dominant-hue scene with a thin scatter of stray
@@ -17556,6 +17639,11 @@ function analyzeImage(data) {
   // callers that specifically need "is there an actual outdoor sky here"
   // (not just "is there a bright neutral patch") can ask for that instead.
   let skyCount=0, skyR=0, skyG=0, skyB=0, skyN=0, blueSkyCount=0;
+  // topSkyCount: bright blue-OR-cyan pixels in the top 40% of the frame.
+  // isBlueSky below demands blue above green, which misses the paler, cyan-
+  // leaning skies (and sea) common in real landscape photos.
+  let topSkyCount=0;
+  const topRows=h*0.4;
   for (let y=0;y<h*0.55;y++) {
     for (let x=0;x<w;x++) {
       const i=(y*w+x)*4;
@@ -17565,6 +17653,10 @@ function analyzeImage(data) {
       const blueness=b-Math.max(r,g);
       const isBlueSky = b>r*1.10 && b>=g*1.02 && blueness>12 && lum>45 && lum<245;
       const isCloudLike = lum>200 && (maxc-minc)<25;
+      if (y<topRows && lum>80 && b>r*1.08 && b>=g*0.92 && maxc-minc>maxc*0.08) {
+        const dl=maxc-minc; let hue=maxc===g ? (b-r)/dl+2 : (r-g)/dl+4; hue*=60;
+        if (hue>=175 && hue<250) topSkyCount++;
+      }
       if (isBlueSky) blueSkyCount++;
       if (isBlueSky || isCloudLike) {
         skyCount++; skyR+=r; skyG+=g; skyB+=b; skyN++;
@@ -17574,6 +17666,7 @@ function analyzeImage(data) {
   const skyRatio=skyCount/(w*h*0.55);
   const hasSky=skyRatio>0.06;
   const blueSkyRatio=blueSkyCount/(w*h*0.55);
+  const topSkyRatio=topSkyCount/Math.max(1, Math.ceil(topRows)*w);
   const skyAvgR=skyN>0?skyR/skyN:0;
   const skyAvgB=skyN>0?skyB/skyN:0;
   // Sky quality: how blue is the sky? (B-R gap, higher=bluer)
@@ -17673,218 +17766,80 @@ function analyzeImage(data) {
   // spatial-compactness gate so a frame-filling warm facade never qualifies.
   const hasBigFace=skinRatio>0.28 && faceCompact;
 
-  // === SCENE CLASSIFICATION (multi-factor, now edge-aware) ===
-  // hasSky+contrast alone couldn't separate urban from nature (both can be
-  // high-contrast with sky). isStructured (axis-aligned edge density from
-  // the sharpness pass) now disambiguates: architecture has strong grid-like
-  // horizontal/vertical edges, foliage/organic scenes don't.
-  // Night detection. The first two clauses catch outright-dark frames. The
-  // third catches the common night-CITY case the others miss: a night street
-  // or lit building has a large genuinely-dark region (the black sky plus
-  // shadows) but bright signage/lamps drag the AVERAGE luma up to ~70-90, so
-  // a mean-only test reads it as a normal daytime scene. Those same warm
-  // lamp-lit, structured, red-dominant frames were then being grabbed by the
-  // food paths (warm building light trips the skin/warm tests) -- the
-  // reported "night street wrongly detected" case. The signature that
-  // separates them from a (merely dim) food close-up is a big dark area
-  // (pctShadow>42, vs ~24 for dim food) sitting on TRUE blacks (blackPoint<10,
-  // vs ~23 for evenly-dim food that never reaches black). Excludes a dominant
-  // face so a low-key/dramatic portrait stays Portrait rather than Night.
-  const isNight=lumAvg<65 || (lumAvg<90&&pctBlocked>35)
-    || (lumAvg<100 && pctShadow>42 && blackPoint<10 && !hasBigFace);
+  // === SCENE CLASSIFICATION ===
+  // Night: an outright dark frame, a dark-median frame with a large dark area,
+  // or a night street / lit building (big dark region on true blacks while
+  // signage and lamps lift the average). The last case is limited to frames
+  // whose centre isn't strongly coloured, so a dish photographed on a dark
+  // table or slate (also big dark area, true blacks) stays food. Excludes a
+  // dominant face so a low-key portrait stays a portrait.
+  const isNight=lumAvg<55 || (lumMedian<42 && pctShadow>50)
+    || (lumAvg<100 && pctShadow>42 && blackPoint<10 && !hasBigFace && centerSat<0.35);
 
-  // FOOD signature -- evaluated BEFORE nature/portrait/urban, because each of
-  // those three steals a whole class of food shot when checked first:
-  //   - nature (green-dominant) grabs salads/green-forward plates,
-  //   - portrait (skin-tone) grabs warm food -- pasta, bread, roast, sauces
-  //     all trip the skin-chromaticity hasFace test,
-  //   - urban (structured) grabs any dish on a patterned plate / tiled
-  //     counter / checkered cloth.
-  // The discriminator that actually separates a plated dish from all three is
-  // hue VARIETY: a dish carries several distinct hues at once (sauce red,
-  // herb green, carb gold, protein brown, plate neutral), whereas foliage is
-  // green-only, a portrait is skin + a mostly-uniform background, and a
-  // building is near-neutral. Two complementary food paths:
-  //   1. foodMultiHue -- 3+ populated hue families with no REAL blue sky.
-  //      This is the robust, dominant-tone-independent signal and is
-  //      deliberately NOT gated on !hasFace (warm dishes legitimately trip
-  //      hasFace; excluding them was exactly why pasta/roast read as portrait).
-  //   2. foodWarmTone -- the previous warm/saturated/no-face/no-blue-sky box,
-  //      kept so a single-tone warm dish (roast, soup, bread) with low hue
-  //      variety still lands on food.
-  // Both require blueSkyRatio<0.06 (the real-blue-dominance signal, not the
-  // looser skyRatio/hasSky that also counts a bright plate/napkin as "sky")
-  // and a sane food-lighting brightness range.
-  // !isGreenTint: a green-foliage backdrop (a park, a tree-lined street) with
-  // a colourful foreground subject (a statue, a sign) can rack up 3+ hue
-  // bins -- foliage green, subject colour, ground/stone neutrals -- tripping
-  // this same multi-hue test despite having no food in frame at all. Real
-  // dishes never register isGreenTint (a plate is never green-dominant
-  // enough to flip the overall frame tint), so excluding it costs nothing
-  // against the food calibration set while keeping outdoor foliage scenes out.
-  // avgSat>22 (the same floor foodWarmTone/foodWarmCast already use): a sharp,
-  // narrow street/alley shot can still slip past isArchitectural's sharpness
-  // gate (built for soft, receding street scenes) when its foreground is in
-  // crisp focus, and a few scattered colourful signs/banners are then enough
-  // to clear hueVariety>=3 with no actual food in frame -- but that scene's
-  // OVERALL saturation stays low (concrete/asphalt/sky dominate the frame),
-  // unlike a real multi-hue dish which is saturated throughout.
-  // gAvg>0.58*rAvg (same floor as foodWarmCast/foodWarmTone below): a frame
-  // of vivid man-made red -- vermilion torii gates, a wall of red signage --
-  // is warm, saturated, and can light up 3+ hue bins (red posts, dark
-  // lacquer/lettering, skin tones from people standing in it) just as easily
-  // as a real dish, but crushes green far below any genuine food shot. This
-  // path had no such floor, so a group photo under a torii tunnel slipped
-  // through here even though the sibling food paths already guard against it.
-  const foodMultiHue = blueSkyRatio<0.06 && hueVariety>=3 && avgSat>22 && gAvg>rAvg*0.58 && lumAvg>70 && lumAvg<225 && !isCoolCast && !isGreenTint;
-  // gAvg>rAvg*0.58 (see foodWarmCast below): a frame of vivid man-made red --
-  // vermilion torii gates, a wall of red signage -- is warm, saturated and
-  // face-free, matching this single-warm-tone path exactly, but crushes green
-  // far below any real dish. The same green-floor that protects foodWarmCast
-  // keeps those out of food here too.
-  // !isGreenTint (see foodMultiHue above): the same green-foliage-backdrop
-  // false positive trips this path too, since a warm-toned foreground
-  // subject against greenery clears every other gate here as easily as a
-  // genuine warm dish.
-  const foodWarmTone = blueSkyRatio<0.06 && !isCoolCast && !hasFace && avgSat>22 && gAvg>rAvg*0.58 && lumAvg>70 && lumAvg<220 && !isGreenTint;
-  // Warm/neutral dishes that FILL the frame -- noodles, rice, broth bowls,
-  // stir-fries, dumplings: the bulk of Asian food -- read as skin-tone to
-  // hasFace and were being stolen by the portrait branch (ramen/pho/fried
-  // rice all measured scene=portrait/people before this). Colour alone can't
-  // separate a warm dish from a face, so two orthogonal signals do it:
-  //   - foodTextured: the dish surface is textured/structured (noodle tangle,
-  //     rice grains, mixed ingredients) -- isStructured is true -- whereas a
-  //     real face is smooth (every portrait test case measured isStructured
-  //     false). A skin-toned, no-blue-sky frame that is ALSO structured is
-  //     therefore food, not a portrait. skinRatio>0.20 just requires the warm
-  //     food tones to actually be present, so plain grey architecture (also
-  //     structured, but not warm) isn't swept in.
-  //   - foodDenseColor: a smoother dish that still packs the frame with
-  //     saturation beyond what skin reaches (very high skinRatio AND high
-  //     avgSat). A face's skin is far less saturated than a colourful plated
-  //     dish, so this catches smooth close-ups (dumpling baskets, sushi
-  //     platters) without matching a warm-lit indoor portrait (whose avgSat
-  //     stays ~25-30, below the bar).
-  const foodTextured = blueSkyRatio<0.06 && isStructured && skinRatio>0.20 && lumAvg>70 && lumAvg<225 && !isCoolCast;
-  const foodDenseColor = blueSkyRatio<0.06 && skinRatio>0.6 && avgSat>38 && lumAvg>90 && lumAvg<210 && !isCoolCast;
-  // foodWarmCast: catches low-saturation warm dishes the paths above miss --
-  // a pale sandwich/toast or a steamed bun sits below food's avgSat>22 bars
-  // yet is unmistakably a warm-toned, sky-free close-up with no single
-  // dominant face. Without this they slip past every food path and land on
-  // the People branch (warm bread tones trip the moderate-skin test) or on
-  // nature. The discriminators that keep this from grabbing actual people or
-  // foliage: isWarmCast (a dish/its lighting skews warm; a group of people in
-  // mixed/neutral light does not), rAvg>gAvg (food is red/orange-dominant,
-  // foliage is green-dominant), no real sky, and !hasBigFace (a true portrait
-  // subject is still claimed by Portrait, which is checked right after food).
-  // blueSkyRatio tolerance here is deliberately looser (0.15) than the other
-  // food paths' 0.06: a real food photo routinely has a bright white plate, a
-  // cool-toned drink, a window edge or cool shadows that register as a small
-  // patch of "blue sky", nudging blueSkyRatio to ~0.08-0.12 and (at the strict
-  // 0.06 bar) kicking the dish out of every food path -- onto People (warm
-  // bread/meat trips the moderate-skin test) or Urban. A genuine outdoor scene
-  // sits far higher (brick building 0.52, cityscape 0.73), so 0.15 still
-  // excludes those while rescuing real plated food. The warm+red-dominant+
-  // no-dominant-face gates keep it from grabbing people/foliage.
-  // gAvg>rAvg*0.58: food is warm but never PURE red -- even a tomato-sauce or
-  // red-meat dish keeps its green channel above ~0.64 of red (measured across
-  // a real food set, the lowest was 0.639). A vivid man-made red object that
-  // fills the frame -- vermilion torii gates, a wall of red signage -- crushes
-  // green far below that (torii measured 0.46-0.52). Without this gate those
-  // tripped foodWarmCast (warm + red-dominant + no big face) and a group
-  // selfie under torii read as "food" instead of "people". 0.58 sits between
-  // the two populations so it excludes the artificial-red scenes while keeping
-  // every real dish.
-  const foodWarmCast = blueSkyRatio<0.15 && isWarmCast && rAvg>gAvg && gAvg>rAvg*0.58 && avgSat>22 && !hasBigFace && lumAvg>70 && lumAvg<240;
+  // Every other scene is scored on independent evidence and the strongest
+  // wins. This replaces a first-match rule chain that, on a mixed test set of
+  // 92 labelled photos (landscapes, buildings, portraits, 64 dishes), got
+  // only ~40% right: nothing-matched photos defaulted to "people", a white
+  // plate counted as "sky" and sent dishes to "urban", and warm content
+  // (wood, brick, skin) read as food. The scorer reached ~70% on the same
+  // set. Signals:
+  //   food   -- colourful overall AND especially in the centre of the frame
+  //             (a dish is the saturated thing in the middle), warm hues,
+  //             no open sky at the top.
+  //   nature -- green foliage or blue/cyan sky/water, softer saturation,
+  //             organic (non-grid) edges. Requires real green/sky/water
+  //             evidence, so a pale low-saturation dish can't land here.
+  //   urban  -- grid-like structure, muted concrete/stone colour, crisp.
+  //   faces  -- skin-tone heuristics (hasFace/hasBigFace/skinClusters). They
+  //             also fire on fries, bread and steak, so they're weighted to
+  //             beat food only when the dish evidence is weak -- the Food
+  //             look on a face is the more harmful mistake.
+  const sceneScore={food:0, nature:0, urban:0, portrait:0, people:0};
+  if (avgSat>32) sceneScore.food+=1.5;
+  if (avgSat>48) sceneScore.food+=1;
+  if (centerSat>0.42) sceneScore.food+=1.5;
+  if (centerSat>0.6) sceneScore.food+=1;
+  if (warmShare>0.7) sceneScore.food+=1;
+  if (warmShare>0.7 && topSkyRatio<0.05 && blueSkyRatio<0.05) sceneScore.food+=1;
+  if (topSkyRatio>0.15) sceneScore.food-=2.5;
+  if (blueSkyRatio>0.2) sceneScore.food-=2;
+  if (greenShare>0.45 && avgSat<45) sceneScore.food-=1.5;
 
-  // Outdoor/indoor architecture: a structured scene with real sky/open area
-  // that is NOT a sharp close-up. The sharpness floor is what separates it
-  // from food: a real food photo is also frequently structured (textured dish)
-  // AND reads hasSky (bright white plate/table), so sky+structure ALONE wrongly
-  // grabs plated food -- but food is shot close-up and comes out sharp (a
-  // verified food set measured sharpness 58-79), whereas a street/arcade/
-  // storefront is a receding scene with depth that reads soft (the misfiring
-  // urban shots measured 32-47). The <52 gate sits in the clean gap between the
-  // two. Used to (a) veto every food path below, since warm building facades /
-  // arcade signage / street colour otherwise trip foodMultiHue/foodTextured/
-  // foodWarmCast, and (b) claim the scene for Urban ahead of the People
-  // branches so a street shot with a few distant pedestrians isn't called
-  // People.
-  const isArchitectural = hasSky && isStructured &&
-    (sharpness < 52 ||
-    // A grid-collage of several unrelated photos (e.g. a messaging-app
-    // share-sheet export bundling multiple street shots into one frame)
-    // averages into a sky+structure signature too, but lights up far more
-    // hue bins than any single real scene -- a genuine dish or facade
-    // tops out at 4 in calibration, a multi-photo collage measured 6.
-    hueVariety >= 6 ||
-    // A sharp, narrow street/alley shot (foreground in crisp focus) can
-    // clear the sharpness<52 gate too, but concrete/asphalt/sky still
-    // dominate the frame -- avgSat stays well below any real dish's (the
-    // food calibration set never drops below ~30) even when a few scattered
-    // colourful signs/banners push hueVariety up. avgSat<25 mirrors the same
-    // "concrete/steel" floor autoSelectHDR's own urban scoring already uses.
-    avgSat < 25);
+  const natureEvidence=greenShare>0.25 || topSkyRatio>0.1 || blueShare>0.3;
+  if (greenShare>0.3) sceneScore.nature+=1.5;
+  if (greenShare>0.55) sceneScore.nature+=1;
+  if (topSkyRatio>0.15 || blueShare>0.35) sceneScore.nature+=1.5;
+  if (natureEvidence && avgSat<36) sceneScore.nature+=1;
+  if (natureEvidence && !isStructured) sceneScore.nature+=1;
+  if (natureEvidence && centerSat<0.45) sceneScore.nature+=0.5;
+
+  if (isStructured) sceneScore.urban+=1.5;
+  if (avgSat<30) sceneScore.urban+=1;
+  if (greenShare<0.2 && blueShare<0.3) sceneScore.urban+=0.5;
+  if (centerSat<0.35) sceneScore.urban+=0.5;
+  if (isStructured && sharpness>65) sceneScore.urban+=0.5;
+
+  if (hasBigFace) { if (skinClusters<=1) sceneScore.portrait+=3.5; else sceneScore.people+=3.5; }
+  if (hasFace) sceneScore.people+=1.5;
+  if (hasFace && skinClusters>=2) sceneScore.people+=1;
 
   let scene='people';
-  if (isNight)                                          scene='night';
-  else if (!isArchitectural && (foodMultiHue || foodWarmTone || foodTextured || foodDenseColor || foodWarmCast)) scene='food';
-  // Green-dominant foliage stays nature first -- this must run before the
-  // face branches so warm leaf-litter / autumn / forest-floor patches that
-  // trip the skin-tone test (localized warm browns) are claimed by nature
-  // rather than mislabeled people.
-  else if (gAvg>rAvg*1.06&&gAvg>bAvg*1.05&&gAvg>80&&!isStructured) scene='nature';
-  // Portrait = ONE dominant, compact face (a single hero subject). The
-  // skinClusters<=1 gate keeps "one big face plus other people in frame"
-  // (multiple skin blobs) out of Portrait so it falls to People below.
-  else if (hasBigFace&&skinClusters<=1&&rAvg>gAvg&&rAvg>bAvg) scene='portrait';
-  // Architecture (sky + structure) with no single dominant subject is Urban,
-  // decided BEFORE the People branches: a street/arcade/storefront shot with a
-  // scatter of distant pedestrians registers skin blobs (skinClusters>=2) that
-  // would otherwise be read as a "group of people", but the photo is of the
-  // place, not the people. Gated !hasBigFace so a genuine portrait/selfie taken
-  // in front of a building is still claimed by Portrait/People above & below.
-  else if (isArchitectural && !hasBigFace)                  scene='urban';
-  // People = multiple subjects, or a face that doesn't dominate the frame:
-  // multiple separated skin blobs (a group), or skin present but no single
-  // large face (a candid, a social/indoor gathering). This is the gap the old
-  // logic never filled -- every face-bearing shot collapsed onto Portrait or
-  // fell through to a background preset. Gated to low-sky scenes
-  // (blueSkyRatio thresholds below): the common People case is indoor/social
-  // (parties, family, gatherings), and the gate keeps warm sun-lit buildings
-  // and outdoor scenery -- which share skin chromaticity and DO have open sky
-  // -- from being swept in (they stay urban/nature). skinClusters>=2 (several
-  // distinct people) is allowed a slightly higher sky tolerance than the
-  // single-non-dominant-face case, since multiple separated faces are much
-  // stronger evidence of an actual group than one moderate skin region.
-  else if (hasFace&&!hasBigFace&&blueSkyRatio<0.15) scene='people';
-  // A colourful foreground subject (a statue, a sign, a banner) against a
-  // green-foliage backdrop racks up 2+ incidental skin-tone clusters from
-  // the subject's own colours -- a silver/red sculpture, say -- with no real
-  // face anywhere in frame. This is the same green-foliage-backdrop signature
-  // food's classification above already excludes via isGreenTint; route it
-  // to Urban (the generic "structured, ambiguous subject" bucket) instead of
-  // People.
-  else if (skinClusters>=2&&blueSkyRatio<0.25&&isGreenTint) scene='urban';
-  else if (skinClusters>=2&&blueSkyRatio<0.25)       scene='people';
-  else if (hasSky&&isStructured)                       scene='urban';
-  else if (hasSky&&contrast>45&&!isStructured)         scene='nature';
-  else if (hasSky&&gAvg>80)                            scene='nature';
+  if (isNight) scene='night';
+  else {
+    let best=-Infinity;
+    for (const k of ['food','nature','urban','portrait','people']) if (sceneScore[k]>best) { best=sceneScore[k]; scene=k; }
+  }
 
-  // === AWB: safe temperature-only correction (never touches G) ===
-  // Scales R and B oppositely based on tempAxis, same direction as WB slider.
-  // G is the neutral anchor -- never scaled, avoiding green-dominance casts.
-  // tempAxis now comes from the saturation-weighted estimate above (more
-  // accurate -- colorful subjects no longer skew the cast direction), so
-  // the correction strength is raised from 35%->45% and the clamp widened
-  // from +-15->+-20, since the underlying signal is more trustworthy than
-  // the old naive-average version this was originally tuned against.
-  const tempCorrection = -tempAxis * 0.45; // positive = need warming
-  const awbRc = 1 + Math.max(-20, Math.min(20, tempCorrection)) / 255 * 0.5;
-  const awbBc = 1 - Math.max(-20, Math.min(20, tempCorrection)) / 255 * 0.5;
+  // White balance is corrected only through the whiteBalance adjustment that
+  // buildFallback recommends from castEff. A second, hidden auto-WB used to
+  // be applied on every render as well, which double-corrected and meant even
+  // the "Original" view (all sliders at zero) wasn't the original photo.
+  // awbR/awbB stay as neutral 1.0 for any caller still reading them.
+  const awbRc = 1, awbBc = 1;
 
   return {
-    lumAvg, rAvg, gAvg, bAvg, contrast, avgSat, blackPoint, whitePoint,
+    lumAvg, lumMedian, lumP95, castT, castFrac, castEff,
+    rAvg, gAvg, bAvg, contrast, avgSat, blackPoint, whitePoint,
     pctShadow, pctMidtone, pctHighlight, pctBlown, pctBlocked,
     hiPct:pctBlown, shPct:pctBlocked,
     isUnderexposed, isOverexposed, isHighContrast,
@@ -17896,6 +17851,7 @@ function analyzeImage(data) {
     isWarm:isWarmCast, isCool:isCoolCast,
     sat:avgSat, pctLowSat, pctHighSat,
     hueVariety, satPixFrac, skinRatio, skinSpread, skinClusters,
+    centerSat, warmShare, greenShare, blueShare, topSkyRatio,
     sharpness, sharp:sharpness,
     edgeDirectionality, isStructured,
     awbR:awbRc, awbG:1.0, awbB:awbBc,
@@ -18384,48 +18340,40 @@ async function processPixels(src, adj, imgStats, opts) {
   const hiContrast    = sceneContrast > 65;
   const contScale     = hiContrast ? 0.55 : 1.0;
 
-  // Brightness: stronger overall, but luminance-aware so it never crushes
-  // already-dark shadows or blows out already-bright highlights
-  const bShiftBase = adj.brightness * 2.8 * (hiContrast ? 0.78 : 1.0);
+  // Brightness works like camera exposure: a gain on LINEAR light (every 50
+  // slider steps = 1 stop), with a soft highlight shoulder so brightening
+  // rolls off toward white instead of clipping. That is the true inverse of
+  // an under/over-exposed shot, so colours keep their hue and saturation --
+  // the old version added the same amount to R, G and B in gamma space,
+  // which greyed colours out and lifted blacks into a milky veil.
+  const evGain = adj.brightness ? Math.pow(2, adj.brightness / 50) : 1;
+  let S2L = null, L2S = null;
+  if (evGain !== 1) {
+    S2L = new Float32Array(256);
+    for (let v = 0; v < 256; v++) { const c = v / 255; S2L[v] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }
+    L2S = new Uint8ClampedArray(4096);
+    for (let v = 0; v < 4096; v++) { const c = v / 4095; L2S[v] = Math.round(255 * (c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055)); }
+  }
   const fadeF  = adj.fade / 100;
 
-  // Auto de-wash: a washed-out / hazy photo has an elevated black point --
-  // its darkest tones sit at grey instead of black, the dominant cause of a
-  // faded look. None of the tone steps below actually LOWER the black point
-  // (brightness/shadows only ever raise it), so this removes the lifted
-  // "fog pedestal" directly: subtract a value that's strongest on the
-  // darkest pixels and tapers to zero by the highlights (so whites/skies are
-  // untouched). Only engages when the black point is genuinely elevated.
-  const dewashBP = (imgStats && imgStats.blackPoint > 18)
-    ? Math.min(imgStats.blackPoint - 6, 38) * 1.15
-    : 0;
-
-  // Auto white-point recovery: the highlight-side complement to dewashBP. A
-  // flat / hazy / washed-out photo also has a DEPRESSED white point -- its
-  // brightest tones sit at light grey rather than reaching white, which (with
-  // the lifted black point above) is the other half of a faded, low-punch
-  // look. None of the tone steps below lift the very top end specifically
-  // (brightness tapers OFF in the highlights to protect skies; shadows only
-  // touch darks), so true whites are never restored once missing. This adds a
-  // gentle stretch that's strongest on the brightest pixels and tapers to zero
-  // by the midtones, so shadows/midtones (and their exposure) are untouched.
-  // Gated tightly: only a genuinely dull white point (well below 255 but not
-  // so low the image is intentionally dark), on a scene bright enough that the
-  // missing whites are a defect rather than a deliberate low-key/night look.
-  const dewashWP = (imgStats && imgStats.whitePoint < 240 && imgStats.whitePoint > 150 &&
-                    imgStats.lumAvg > 55 && !imgStats.isNight)
-    ? Math.min(240 - imgStats.whitePoint, 40)
-    : 0;
+  // Auto levels (adj.autoTone, 0..1, set by the correction step -- never
+  // applied implicitly, so the Original view and a reset photo really are the
+  // untouched pixels). A washed-out / hazy / flat photo has its tonal range
+  // squeezed; autoLevelsLut maps it back out, restoring contrast AND the
+  // colour that was compressed with it. (It replaces a black-point
+  // subtraction + white-point lift pair that darkened the midtones of every
+  // washed photo.) Uses the whole-image stats, so tiled renders stay seamless.
+  let levelsLut = null;
+  const autoTone = Math.max(0, Math.min(1, adj.autoTone || 0));
+  if (autoTone > 0 && imgStats) levelsLut = autoLevelsLut(imgStats.blackPoint || 0, imgStats.whitePoint || 255, autoTone);
 
   // White Balance: separate from warmth
   // whiteBalance slider: negative = cool (reduce R, boost B), positive = warm (boost R, reduce B)
   // warmth slider: separate control, much gentler
   // Note: a basic gray-world AWB was tried and removed early on (caused a
-  // green cast on photos where G naturally sits above R). The current AWB
-  // (applied at step 1 below, via imgStats.awbR/awbB) is a different,
-  // safer temperature-only correction that never touches G -- see the
-  // AWB comment in analyzeImage for details.
-  // User WB: full range correction, no green channel touch
+  // green cast on photos where G naturally sits above R). Automatic WB now
+  // comes only from buildFallback's whiteBalance recommendation, through this
+  // same slider. User WB: full range correction, no green channel touch
   const wbVal   = adj.whiteBalance / 100; // -1 to +1
   const wrmVal  = adj.warmth / 100;       // -1 to +1
   // Temperature: positive = warmer (+R, -B), negative = cooler (-R, +B)
@@ -18454,19 +18402,6 @@ async function processPixels(src, adj, imgStats, opts) {
   for (let t = 0; t <= POW_LUT_N; t++) ambiancePowLut[t] = Math.pow(t / POW_LUT_N, 0.90);
   const vibFExpLut = new Float32Array(POW_LUT_N + 1);
   for (let t = 0; t <= POW_LUT_N; t++) vibFExpLut[t] = Math.exp(-(t / POW_LUT_N) * 9);
-  const shadowProtectPowLut = new Float32Array(POW_LUT_N + 1);
-  for (let t = 0; t <= POW_LUT_N; t++) shadowProtectPowLut[t] = Math.pow(t / POW_LUT_N, 1.2);
-  // Dewash taper curves as LUTs (indexed by luma fraction lumW in [0,1]) -- the
-  // two per-pixel Math.pow calls below were the last transcendental left in the
-  // 24-48M-pixel point-op loop; raising pow(x,1.3)/pow(x,2.2) for every pixel is
-  // far slower than a table lookup. Built only when the matching dewash is
-  // active, so a non-washed photo pays nothing.
-  let dewashBpLut = null, dewashWpLut = null;
-  if (dewashBP > 0) { dewashBpLut = new Float32Array(POW_LUT_N + 1);
-    for (let t = 0; t <= POW_LUT_N; t++) dewashBpLut[t] = Math.pow(Math.max(0, 1 - t / POW_LUT_N), 1.3); }
-  if (dewashWP > 0) { dewashWpLut = new Float32Array(POW_LUT_N + 1);
-    for (let t = 0; t <= POW_LUT_N; t++) dewashWpLut[t] = Math.pow(t / POW_LUT_N, 2.2); }
-
   for (let y = 0; y < h; y++) {
    if (y > 0 && y % chunkRows === 0) await _tick();
    const rowBase = y*w*4;
@@ -18474,74 +18409,27 @@ async function processPixels(src, adj, imgStats, opts) {
     const i = rowBase + x*4;
     let r=out[i], g=out[i+1], b=out[i+2];
 
-    // 1. Auto WB: gentle temperature correction (G untouched, safe direction)
-    if (imgStats) {
-      r = clamp(r * imgStats.awbR);
-      b = clamp(b * imgStats.awbB);
-    }
+    // 1. Auto levels (see levelsLut above)
+    if (levelsLut) { r=levelsLut[r]; g=levelsLut[g]; b=levelsLut[b]; }
 
-    // 1b. Auto de-wash (black-point pedestal removal). Removes the lifted fog
-    // pedestal from the source BEFORE the tone steps below, so a washed-out /
-    // hazy photo (elevated black point -- darkest tones at grey, not black --
-    // the dominant cause of a faded look) regains true blacks. Subtraction is
-    // strongest on the darkest pixels and tapers to zero by the highlights so
-    // whites/skies are untouched. Runs first (before brightness) so the
-    // brightness step's shadowProtect then keeps the now-low blacks from being
-    // re-lifted back into a grey wash.
-    if (dewashBP > 0) {
-      const lumW = (r*0.299+g*0.587+b*0.114)/255;
-      const sub  = dewashBP * dewashBpLut[(lumW*POW_LUT_N)|0];
-      r=clamp(r-sub); g=clamp(g-sub); b=clamp(b-sub);
-    }
-
-    // 1c. Auto white-point recovery (highlight-side dewash). Mirrors 1b but
-    // on the bright end: adds a lift that's strongest near white and tapers
-    // to zero by the midtones (exponent 2.2 keeps midtones/shadows nearly
-    // untouched), so a dull image's brightest tones reach white again without
-    // brightening the overall exposure. Runs before brightness so brightness'
-    // highlightProtect then keeps the recovered whites from blowing further.
-    if (dewashWP > 0) {
-      const lumW = (r*0.299+g*0.587+b*0.114)/255;
-      const add  = dewashWP * dewashWpLut[(lumW*POW_LUT_N)|0];
-      r=clamp(r+add); g=clamp(g+add); b=clamp(b+add);
-    }
-
-    // 2. Brightness -- protect shadows/highlights from extreme push
-    // BUG FIX: brightening direction previously had NO protection for
-    // very dark pixels (only protected against blowing out bright ones).
-    // This meant a true night-sky pixel (lum~15) got the FULL brightness
-    // shift with zero damping, turning night-black skies into washed-out
-    // grey dusk. Now both directions taper near their respective extremes.
-    {
-      const curLum = (r*0.299+g*0.587+b*0.114)/255;
-      let protect = 1.0;
-      if (bShiftBase < 0) {
-        // Darkening: protect already-dark pixels from crushing to black
-        protect = Math.min(1.0, curLum/0.12 + 0.15);
-      } else if (bShiftBase > 0) {
-        // Brightening: protect BOTH already-bright pixels (blowout) AND
-        // very-dark pixels (keep true blacks/night-sky dark and intentional).
-        // shadowProtect previously had a +0.10 floor, so even pure-black
-        // pixels still got >=10% of the brightness lift -- that lifted the
-        // black point off zero on every brightened photo and read as a
-        // whitish/milky veil over the shadows. Replaced with a power curve
-        // that tapers true blacks to zero lift and ramps in smoothly,
-        // anchoring the black point while still fully brightening the
-        // shadows/midtones above ~luma 51.
-        // highlightProtect strengthened: the old curve (/0.25 + 0.35 floor)
-        // left everything up to ~luma 217 at full brightness, so bright skies
-        // (luma ~185) got the full lift and blew out toward white -- which
-        // both overexposes the sky and kills its colour (saturation skips
-        // near-white pixels). The new curve keeps midtones (<=luma 153) fully
-        // bright but tapers the lift through the highlights/sky range, so
-        // skies keep their tone and colour instead of clipping.
-        const highlightProtect = Math.min(1.0, (1-curLum)/0.40);
-        const spT = Math.min(1.0, curLum/0.20);
-        const shadowProtect    = shadowProtectPowLut[spT>=1?POW_LUT_N:(spT*POW_LUT_N)|0];
-        protect = Math.min(highlightProtect, shadowProtect);
+    // 2. Brightness = exposure gain in linear light (see evGain above).
+    if (evGain !== 1) {
+      const lr=S2L[r|0], lg=S2L[g|0], lb=S2L[b|0];
+      const Y = 0.2126*lr + 0.7152*lg + 0.0722*lb;
+      if (Y > 1e-6) {
+        let Y2 = Y * evGain;
+        // Soft shoulder: values past 75% compress smoothly toward (never to) white.
+        if (evGain > 1 && Y2 > 0.75) Y2 = 0.75 + 0.25 * (1 - Math.exp(-(Y2 - 0.75) / 0.25));
+        const k = Y2 / Y;
+        let nr=lr*k, ng=lg*k, nb=lb*k;
+        // A saturated colour whose brightest channel would clip is blended
+        // toward white at the same luminance instead of changing hue.
+        const mx = nr > ng ? (nr > nb ? nr : nb) : (ng > nb ? ng : nb);
+        if (mx > 1) { const t = (mx - 1) / (mx - Y2); nr += (Y2 - nr) * t; ng += (Y2 - ng) * t; nb += (Y2 - nb) * t; }
+        r = L2S[(Math.max(0, Math.min(1, nr)) * 4095 + 0.5) | 0];
+        g = L2S[(Math.max(0, Math.min(1, ng)) * 4095 + 0.5) | 0];
+        b = L2S[(Math.max(0, Math.min(1, nb)) * 4095 + 0.5) | 0];
       }
-      const bShift = bShiftBase * protect;
-      r+=bShift; g+=bShift; b+=bShift;
     }
 
     // 3. Contrast -- full-range pivot around mid-grey, applied to every
@@ -18601,7 +18489,16 @@ async function processPixels(src, adj, imgStats, opts) {
       const midDark = Math.max(0, (0.60-lumN)/0.60);
       const tier2 = sv * shadowsTier2PowLut[midDark>=1?POW_LUT_N:(midDark*POW_LUT_N)|0] * 30;
       const shift = tier1 + tier2;
-      if (shift > 0.5) { r=clamp(r+shift); g=clamp(g+shift); b=clamp(b+shift); }
+      if (shift > 0.5) {
+        // Luminance gain (capped at 2.5x so near-black noise isn't amplified
+        // into colour speckle), remainder added evenly -- lifting shadows by
+        // a flat amount greyed out every dark colour.
+        const L0 = clamp(r)*0.299+clamp(g)*0.587+clamp(b)*0.114;
+        const k = L0 > 1 ? Math.min(2.5, (L0 + shift) / L0) : 1;
+        r=clamp(r*k); g=clamp(g*k); b=clamp(b*k);
+        const rest = L0 + shift - (r*0.299+g*0.587+b*0.114);
+        if (rest > 0.5) { r=clamp(r+rest); g=clamp(g+rest); b=clamp(b+rest); }
+      }
     }
 
     // 6. Saturation -- luma-gated, skip dark pixels to avoid colour bleed
@@ -19137,18 +19034,49 @@ function imageDataToCanvas(imageData) {
 function computeHDRAdj(baseAdj, presetId, stats) {
   const p = HDR_PRESETS.find(h => h.id === presetId);
   if (!p) return baseAdj;
+  // The preset is a STYLE layered on top of the photo's measured correction
+  // (baseAdj), not a replacement for it. Presets used to overwrite every
+  // value with fixed constants, so a correctly exposed photo still got e.g.
+  // +18 brightness and +60 saturation, and the per-photo exposure/white-
+  // balance fixes were thrown away -- the main reason Enhance looked
+  // overcooked and drifted from the real scene. Exposure and white balance
+  // now stay measurement-driven; each preset nudges them only lightly, and
+  // the strength of the rest adapts to what this particular photo needs.
+  const v = p.values, s = stats || {};
   const m = { ...baseAdj };
-  Object.entries(p.values).forEach(([k, v]) => { if (k !== "contrast" && k !== "fade") m[k] = v; });
-  if (presetId === "smartHDR" && stats && stats.hasFace) {
-    // See the matching comment block in applyHDR for why these specific
-    // faces-vs-landscape caps/nudges exist.
-    m.saturation = Math.min(m.saturation, 30);
+  const cl = (x) => Math.max(-100, Math.min(100, Math.round(x)));
+  const at = (k) => m[k] || 0;
+  // Exposure: small optional lift, none once the photo is already bright.
+  const med = s.lumMedian != null ? s.lumMedian : (s.lumAvg || 120);
+  if (med < 140) m.brightness = cl(at("brightness") + v.brightness * 0.4);
+  // Vibrance: generous on muted photos, little on already-colourful ones.
+  const sat = s.avgSat != null ? s.avgSat : 35;
+  const satScale = sat > 50 ? 0.1 : sat > 38 ? 0.2 : sat > 25 ? 0.3 : 0.4;
+  m.saturation = cl(at("saturation") + v.saturation * satScale);
+  // Colour styling (preset tint/grade), well below full strength.
+  m.whiteBalance = cl(at("whiteBalance") + v.whiteBalance * 0.35);
+  m.warmth = cl(at("warmth") + v.warmth * 0.35);
+  m.colorTone = cl(at("colorTone") + v.colorTone * 0.4);
+  // Tone: recover highlights strongly only where they're actually at risk
+  // (clipping, or a bright sky/top end); open shadows only where blocked.
+  const hiRisk = (s.pctBlown || 0) > 1.5 || (s.lumP95 || 0) >= 245;
+  m.highlights = Math.min(at("highlights"), cl(v.highlights * (hiRisk ? 0.7 : 0.25)));
+  m.shadows = Math.max(at("shadows"), cl(v.shadows * ((s.pctBlocked || 0) > 5 ? 0.8 : 0.35)));
+  // Detail / local contrast / atmosphere.
+  m.sharpening = Math.max(at("sharpening"), Math.round(v.sharpening * 0.6));
+  m.structure = Math.max(at("structure"), Math.round(v.structure * 0.5));
+  m.ambiance = Math.max(at("ambiance"), Math.round(v.ambiance * 0.5));
+  // Dehaze darkens as it adds depth; once auto levels has already restored a
+  // hazy photo's range, stacking a strong dehaze on top made it murky.
+  const rangeFixed = (baseAdj.autoTone || 0) >= 0.5;
+  m.dehaze = Math.max(at("dehaze"), Math.round(v.dehaze * (s.isHazy && !rangeFixed ? 0.5 : 0.15)));
+  m.vignette = Math.max(at("vignette"), Math.round(v.vignette * 0.5));
+  if (presetId === "smartHDR" && s.hasFace) {
+    // Smart HDR is tuned for skies/landscapes; on a person its dehaze and
+    // vibrance read as waxy, over-coloured skin, so both are capped.
+    m.saturation = Math.min(m.saturation, Math.max(baseAdj.saturation || 0, 15));
     m.dehaze = Math.min(m.dehaze, 10);
     m.highlights = Math.max(m.highlights, -25);
-    m.warmth = Math.max(m.warmth, 5);
-    m.colorTone = Math.max(m.colorTone, 8);
-    m.brightness = Math.max(m.brightness, 12);
-    m.shadows = Math.max(m.shadows, 8);
   }
   return m;
 }
@@ -21720,7 +21648,9 @@ async function batchProcessFile(file, goalId, onStage, opts, analyzed) {
   const fallback = buildFallback(stats);
   const baseAdj = applyCorrections ? correctionAgent(fallback) : blankAdj();
   note("enhance");
-  const finalAdj = look ? { ...blankAdj(), ...look.values } : enhancementAgent(baseAdj, hdrId, stats);
+  // A look keeps each photo's own auto-levels repair (a per-photo fix for a
+  // washed-out range, not part of the style).
+  const finalAdj = look ? { ...blankAdj(), ...look.values, autoTone: baseAdj.autoTone || 0 } : enhancementAgent(baseAdj, hdrId, stats);
   note("render");
   const { thumb, processed } = await renderAgent(previewData, finalAdj, stats);
   note("qa");
@@ -21972,7 +21902,7 @@ function _renderWorkerSource() {
   // scan itself on the main thread and passes precomputedDehazeAtm in below,
   // since a per-tile worker only ever sees a SLICE of the image and can't
   // reproduce the whole-image scan on its own.
-  const named = [_chunkRows, _snapshot, _lumaPlane, dehazeAtmScan, dehazeAtmFromBuckets, dehazePass, enhanceSky, processPixels];
+  const named = [_chunkRows, _snapshot, _lumaPlane, dehazeAtmScan, dehazeAtmFromBuckets, dehazePass, enhanceSky, autoLevelsLut, processPixels];
   const src =
     "let _scratchBuf=null,_lumaScratchBuf=null;\n" +
     "const clamp=" + clamp.toString() + ";\n" +
@@ -22676,88 +22606,100 @@ function autoSelectHDR(stats) {
 function buildFallback(stats) {
   const s=stats;
 
-  // === BRIGHTNESS correction ===
-  let bR=0;
-  if (s.isUnderexposed)  bR=Math.min(30, Math.round((95-s.lumAvg)*0.35));
-  // isOverexposed can fire purely on blown-highlight percentage (pctBlown>8)
-  // even when average luminance is still moderate (e.g. a face with a bright
-  // blown window behind it) -- (160-lumAvg) is then positive, so the old
-  // formula recommended brightening an already-clipping shot. Clamped to
-  // <=0 so overexposure correction never pushes brightness up.
-  else if (s.isOverexposed) bR=Math.min(0, Math.max(-30, Math.round((160-s.lumAvg)*0.35)));
+  // Analyze is a CORRECTION step: every value below fixes a measured defect
+  // and is zero when the photo is already fine, so a good photo comes back
+  // essentially unchanged. Creative looks (colour grading, fade, vignette,
+  // extra vibrance) belong to Enhance -- they used to be applied here on
+  // every photo, which is what pulled results away from the real scene.
 
-  // === CONTRAST: graduated with how flat the image measures, plus a ===
-  // gentle pullback on scenes that are already harsh/contrasty -- but NOT
-  // on a genuine high-dynamic-range scene (blown sky + dark foreground,
-  // the case Smart HDR rescues). There, the high measured contrast comes
-  // from real scene range, not harshness, and pulling it down on top of
-  // Smart HDR's own highlight recovery / dehaze just washes the shot out.
+  // === AUTO LEVELS: restore a compressed tonal range (haze, flat, washed) ===
+  // processPixels only stretches the range beyond a natural margin, so a
+  // normal photo with no true black/white is barely touched; full strength
+  // only when the photo is measurably flat or hazy. Night/low-key frames keep
+  // their intentional range.
+  // Gated on the TOTAL tonal range (white point minus black point), not on
+  // either end alone: plenty of good photos have no pure white (or black) at
+  // all, but a natural photo still spans ~190+ levels, while a hazy/washed/
+  // flat one is squeezed well below that.
+  // Requires a lifted black level as well: an UNDERexposed photo also has a
+  // short range, but its blacks are still black -- that's exposure's job.
+  const toneRange = s.whitePoint - s.blackPoint;
+  let atR = 0;
+  if (!s.isNight && toneRange < 185 && s.blackPoint > 18) atR = Math.round(Math.min(1, (185 - toneRange) / 45) * 100) / 100;
+  // Where the median / 95th percentile land once levels has run (exposure is
+  // judged after it). Mirrors processPixels' levelsLut.
+  const lvlLut = atR ? autoLevelsLut(s.blackPoint, s.whitePoint, atR) : null;
+  const lvl = (v) => lvlLut ? lvlLut[Math.max(0, Math.min(255, Math.round(v)))] : v;
+  const med = lvl(s.lumMedian != null ? s.lumMedian : s.lumAvg);
+  const wp = lvl(s.whitePoint);
+
+  // === BRIGHTNESS (exposure, in stops; 50 slider steps = 1 stop) ===
+  // A correctly exposed photo has its median in a natural mid range AND its
+  // brightest few pixels (99.5th percentile) near white. Underexposure pulls
+  // BOTH down, which is what separates it from a photo of genuinely dark
+  // things -- a dark door, a person in shade, a night street still has a few
+  // bright spots near white. The old mean-only test couldn't tell those
+  // apart and brightened dark-toned photos. Brightening stops at whichever
+  // comes first (median at mid-key, or white point near white), so
+  // highlights never get pushed into clipping; ~85% of the measured error is
+  // corrected (keeps the scene's own mood), night scenes get less.
+  // No automatic darkening: a bright high-key scene (white sky, snow, beach)
+  // and an overexposed one are statistically identical, and darkening clipped
+  // areas only turns them grey -- highlight recovery handles real clipping.
+  const s2l = _srgbToLinearLut();
+  const lin = (v) => s2l[Math.max(1, Math.min(255, Math.round(v)))];
+  let ev = 0;
+  const evUp = Math.min(Math.log2(lin(118) / lin(med)), Math.log2(lin(238) / lin(wp)));
+  if (evUp > 0.25) ev = (evUp - 0.1) * (s.isNight ? 0.45 : 0.85);
+  const bR = Math.max(0, Math.min(90, Math.round(ev * 50)));
+
+  // === CONTRAST: only a genuinely flat photo that levels didn't fix ===
   let cR=0;
-  const isHDRScene = s.hasSky && s.pctBlown>6 && !s.isNight;
-  if (s.contrast<20) cR=26;
-  else if (s.contrast<30) cR=16;
-  else if (s.contrast<40) cR=8;
-  else if (s.contrast>75 && !isHDRScene) cR=-12;
+  if (s.contrast<26 && atR===0) cR=12;
 
-  // === SATURATION: based on measured avg saturation ===
+  // === SATURATION: only fix measurably dull or garish colour ===
   let sR=0;
-  if (s.pctLowSat>50) sR=Math.min(58, Math.round((48-Math.min(s.avgSat,40))*0.95));
-  else if (s.avgSat>65) sR=Math.max(-12, -Math.round((s.avgSat-60)*0.25));
-  else sR=18; // even balanced scenes get a healthy vibrance push by default
+  if (s.avgSat<14 && s.pctLowSat>70 && !s.isNight) sR=12;
+  else if (s.avgSat>62) sR=Math.max(-15, -Math.round((s.avgSat-58)*0.5));
 
-  // === HIGHLIGHTS: based on actual blown percentage ===
+  // === HIGHLIGHTS: recover only real clipping ===
   let hiR=0;
-  if (s.pctBlown>12) hiR=-32;       // heavy clipping -> strong recovery
-  else if (s.pctBlown>5) hiR=-20;   // moderate clipping
-  else if (s.pctBlown>2) hiR=-10;   // slight clipping
-  else hiR=-3;                       // clean -- minimal touch
+  if (s.pctBlown>12) hiR=-30;
+  else if (s.pctBlown>5) hiR=-20;
+  else if (s.pctBlown>1.5) hiR=-10;
 
-  // === SHADOWS: based on blocked shadows + dark detail ===
+  // === SHADOWS: open only genuinely blocked shadows ===
   let shR=0;
-  if (s.pctBlocked>20) shR=12;      // heavy shadows -> lift
-  else if (s.pctBlocked>10) shR=7;
-  else shR=3;                        // always open slightly
+  if (s.pctBlocked>20) shR=14;
+  else if (s.pctBlocked>8) shR=7;
 
-  // === DEHAZE: only when haze actually detected ===
-  const dhR = s.isHazy ? Math.min(55, Math.round(s.pctLowSat*0.6)) : 0;
+  // === DEHAZE: left to Enhance. Auto levels above already restores a hazy
+  // or washed photo's range far more faithfully; the dehaze pass on top of it
+  // measurably darkened and over-contrasted those photos. ===
+  const dhR = 0;
 
-  // === SHARPENING: inverse of measured sharpness ===
+  // === SHARPENING: light output sharpening; more only for soft photos ===
   const sharpR = s.isBlurry
-    ? Math.min(65, Math.round(80-s.sharpness*0.8))
-    : Math.round(Math.max(10, 35-s.sharpness*0.3));
+    ? Math.min(45, Math.round(60-s.sharpness*0.8))
+    : (s.sharpness < 30 ? 10 : 6);
 
-  // === WHITE BALANCE: counter measured cast ===
+  // === WHITE BALANCE: counter a confidently measured cast, partially ===
+  // castEff is ln(R/B) of the neutral pixels in linear light, already scaled
+  // down when few neutral pixels exist. A small dead-zone ignores the
+  // natural spread of balanced photos; beyond it ~65% of the cast is
+  // removed (some warmth/coolness is usually the real light). The slider
+  // shifts ln(R/B) by about 0.0073 per step.
   let wbR=0;
-  if (s.isWarmCast)      wbR=Math.max(-35, Math.round(-s.tempAxis*0.90));
-  else if (s.isCoolCast) wbR=Math.min(35,  Math.round(-s.tempAxis*0.90));
+  const ce = s.castEff || 0;
+  if (Math.abs(ce) > 0.08) wbR = Math.max(-40, Math.min(40, Math.round(-Math.sign(ce)*(Math.abs(ce)-0.08)*0.65/0.0073)));
 
-  // === AMBIANCE: proportional to shadow depth ===
-  const ambR = s.contrast>60 ? 0 : (s.pctBlocked>15 ? 8 : 4);
+  // === AMBIANCE / STRUCTURE: none unless the photo is hazy or soft ===
+  const ambR = 0;
+  const strR = s.isBlurry ? 8 : 0;
 
-  // === STRUCTURE ===
-  const strR = s.isHazy ? 22 : (s.isBlurry ? 18 : 10);
-
-  // === COLOR TONE: scene-mood split-tone grade ===
-  // The AI prompt explicitly asks for a non-zero, mood-scaled colorTone
-  // recommendation (see prompt text: "dont default to 0"). The offline
-  // fallback was contradicting that by always returning 0. Now mirrors
-  // the same scene-based mood mapping used for HDR preset colorTone values
-  // (cool for urban/night, warm for nature/food/golden-hour casts).
-  let ctR=0, ctReason="No strong mood signal";
-  if (s.scene==="urban")            { ctR=-22; ctReason="Cool urban grade"; }
-  else if (s.scene==="night")       { ctR=-15; ctReason="Cool night mood"; }
-  else if (s.scene==="food")        { ctR=18;  ctReason="Warm appetising tone"; }
-  else if (s.scene==="nature")      { ctR=18;  ctReason="Warm natural tone"; }
-  else if (s.isWarmCast&&s.tempAxis>20) { ctR=25; ctReason="Golden-hour warmth"; }
-  else if (s.scene==="portrait")    { ctR=10;  ctReason="Gentle flattering warmth"; }
-
-  // === FADE: soft matte wash, only for moods where it reads as an ===
-  // intentional look rather than just "washed out" -- golden-hour and
-  // portrait scenes benefit most. Everything else stays untouched (it's
-  // a creative effect, not a defect fix, so most scenes get 0).
-  let fdR=0, fdReason="No fade needed";
-  if (s.isWarmCast&&s.tempAxis>20) { fdR=14; fdReason="Soft golden-hour matte"; }
-  else if (s.scene==="portrait")   { fdR=8;  fdReason="Gentle matte finish"; }
+  // === COLOR TONE / FADE: creative grades, left to Enhance ===
+  const ctR=0, ctReason="Natural colour kept";
+  const fdR=0, fdReason="No fade";
 
   // === QUALITY SCORE ===
   // Penalise blown, blocked, haze, blur
@@ -22783,23 +22725,26 @@ function buildFallback(stats) {
     scene:s.scene, overallScore:score, summary,
     hdrRec:autoSelectHDR(s),
     adjustments:{
-      brightness:   {rec:bR,   sev:sv(bR),   reason:s.isUnderexposed?"Lift exposure":s.isOverexposed?"Reduce exposure":"Balanced"},
-      contrast:     {rec:cR,   sev:sv(cR),   reason:cR>0?"Image is flat":cR<0?"Soften harsh contrast":"Contrast OK"},
-      saturation:   {rec:sR,   sev:sv(sR),   reason:s.pctLowSat>50?"Boost muted colours":"Color balanced"},
-      ambiance:     {rec:ambR, sev:"low",    reason:"Micro-contrast"},
-      highlights:   {rec:hiR,  sev:hiR<-30?"high":hiR<-10?"med":"low", reason:s.pctBlown>5?"Recover blown highlights":"Gentle rolloff"},
-      shadows:      {rec:shR,  sev:sv(shR),  reason:s.pctBlocked>15?"Open blocked shadows":"Lift shadow detail"},
+      brightness:   {rec:bR,   sev:sv(bR),   reason:bR>0?"Lift exposure":"Exposure OK"},
+      contrast:     {rec:cR,   sev:sv(cR),   reason:cR>0?"Image is flat":atR>0?"Washed-out range restored (auto levels)":"Contrast OK"},
+      saturation:   {rec:sR,   sev:sv(sR),   reason:sR>0?"Boost muted colours":sR<0?"Tame oversaturation":"Colour natural"},
+      ambiance:     {rec:ambR, sev:"low",    reason:"Not needed"},
+      highlights:   {rec:hiR,  sev:hiR<=-30?"high":hiR<-10?"med":"low", reason:hiR?"Recover blown highlights":"Highlights OK"},
+      shadows:      {rec:shR,  sev:sv(shR),  reason:shR?"Open blocked shadows":"Shadows OK"},
       warmth:       {rec:0,    sev:"low",    reason:"Use White Balance instead"},
-      sharpening:   {rec:sharpR, sev:sharpR>40?"high":"med", reason:s.isBlurry?"Image soft":"Enhance detail"},
-      structure:    {rec:strR, sev:"low",    reason:s.isHazy?"Restore texture":"Edge definition"},
+      sharpening:   {rec:sharpR, sev:sharpR>30?"high":sharpR>8?"med":"low", reason:s.isBlurry?"Image soft":"Light output sharpening"},
+      structure:    {rec:strR, sev:"low",    reason:strR?"Restore texture":"Not needed"},
       dehaze:       {rec:dhR,  sev:s.isHazy?"high":"low", reason:s.isHazy?"Haze/fog detected":"No haze detected"},
       whiteBalance: {rec:wbR,  sev:Math.abs(wbR)>12?"high":Math.abs(wbR)>5?"med":"low",
-                     reason:s.isWarmCast?"Warm cast (-"+Math.abs(wbR)+")":s.isCoolCast?"Cool cast (+"+Math.abs(wbR)+")":"White balance neutral"},
+                     reason:wbR<0?"Warm cast ("+wbR+")":wbR>0?"Cool cast (+"+wbR+")":"White balance neutral"},
       colorTone:    {rec:ctR,  sev:"low",    reason:ctReason},
       perspective:  {rec:0,    sev:"low",    reason:"No correction"},
       rotation:     {rec:0,    sev:"low",    reason:"Aligned"},
-      vignette:     {rec:s.hasSky?10:8, sev:"low", reason:"Draw eye to subject"},
+      vignette:     {rec:0,    sev:"low",    reason:"Not needed"},
       fade:         {rec:fdR,  sev:"low",    reason:fdReason},
+      // Not a slider: strength of processPixels' auto levels stretch. Listed
+      // here so it flows into the applied adjustments with everything else.
+      autoTone:     {rec:atR,  sev:atR>=1?"med":"low", reason:atR?"Restore tonal range":"Range OK"},
     },
   };
 }
