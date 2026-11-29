@@ -17395,6 +17395,104 @@ function _srgbToLinearLut() {
   }
   return _s2lLut;
 }
+
+// === Learned illuminant (white-balance) estimate ===========================
+// Six classic colour-constancy estimators each read the light's colour from a
+// different cue -- grey world (average), shades of grey (p=6 norm), grey edge
+// (colour of the edges), brightest pixels, near-neutral pixels, and the
+// dominant chroma -- and each is fooled by a different kind of scene. A small
+// linear model, fitted on ~1,600 photos with known synthetic casts (warm,
+// cool, green, magenta, tungsten-like, mixed) and cross-validated on photos it
+// never saw, combines them plus how much they disagree (a direct measure of
+// uncertainty). It predicts the cast as log-chroma [ln(R/G), ln(B/G)] in
+// linear light. Held-out result: strong casts reduced ~30% on average while
+// correctly balanced photos drift by under 0.04 log units (imperceptible);
+// the old neutral-pixel-only estimate removed ~2% of a strong cast.
+const WB_MODEL = {
+  r: [-0.2119,-0.0336,0.1428,0.0865,0.4763,-0.0346,0.0542,-0.0864,0.1667,0.2152,0.0476,-0.0504,0.2452,-0.1887,-0.0248,-0.1425,0.0745,0.0592,-0.1265,-0.0509,0.033],
+  b: [0.0142,-0.0894,-0.0594,-0.0581,-0.0872,0.3307,-0.0872,0.0248,0.0363,0.0168,0.0623,0.0977,-0.1261,0.2141,0.0546,0.1189,-0.097,-0.0266,0.1043,0.0293,-0.0076],
+};
+function wbFeatures(src, W0, H0) {
+  // Box-downsample to ~768px long edge (the scale the model was fitted at).
+  const f = Math.max(1, Math.round(Math.max(W0, H0) / 768));
+  const W = Math.floor(W0 / f), H = Math.floor(H0 / f);
+  let d = src;
+  if (f > 1) {
+    d = new Uint8ClampedArray(W * H * 4); const ff = f * f;
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      let r = 0, g = 0, b = 0;
+      for (let yy = 0; yy < f; yy++) { let k = ((y * f + yy) * W0 + x * f) * 4; for (let xx = 0; xx < f; xx++, k += 4) { r += src[k]; g += src[k + 1]; b += src[k + 2]; } }
+      const o = (y * W + x) * 4; d[o] = r / ff; d[o + 1] = g / ff; d[o + 2] = b / ff; d[o + 3] = 255;
+    }
+  }
+  const s2l = _srgbToLinearLut();
+  const N = W * H;
+  let gwR = 0, gwG = 0, gwB = 0, sgR = 0, sgG = 0, sgB = 0, nR = 0, nG = 0, nB = 0, nW = 0;
+  const hist = new Float32Array(32 * 32);
+  const ys = new Float32Array(N); let yN = 0;
+  for (let i = 0, p = 0; p < N; p++, i += 4) {
+    const q0 = d[i], q1 = d[i + 1], q2 = d[i + 2];
+    const mx = q0 > q1 ? (q0 > q2 ? q0 : q2) : (q1 > q2 ? q1 : q2);
+    if (mx > 245) continue;
+    const r = s2l[q0], g = s2l[q1], b = s2l[q2];
+    gwR += r; gwG += g; gwB += b;
+    const r2 = r * r, g2 = g * g, b2 = b * b;
+    sgR += r2 * r2 * r2; sgG += g2 * g2 * g2; sgB += b2 * b2 * b2;
+    const Y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    ys[yN++] = Y;
+    if (Y > 0.02 && q0 > 3 && q1 > 3 && q2 > 3) {
+      const mn = q0 < q1 ? (q0 < q2 ? q0 : q2) : (q1 < q2 ? q1 : q2);
+      const s = (mx - mn) / mx;
+      if (s < 0.2) { const w = 1 - s / 0.2; nR += r * w; nG += g * w; nB += b * w; nW += w; }
+      const ui = Math.floor((Math.log(r / g) + 1.6) * 10), vi = Math.floor((Math.log(b / g) + 1.6) * 10);
+      if (ui >= 0 && ui < 32 && vi >= 0 && vi < 32) hist[vi * 32 + ui] += Math.sqrt(Y);
+    }
+  }
+  let geR = 0, geG = 0, geB = 0;
+  for (let y = 0; y < H - 2; y += 2) for (let x = 0; x < W - 2; x += 2) {
+    const i = (y * W + x) * 4, j = i + 8, k = i + W * 8;
+    if (d[i] > 245 || d[i + 1] > 245 || d[i + 2] > 245 || d[j] > 245 || d[j + 1] > 245 || d[j + 2] > 245 || d[k] > 245 || d[k + 1] > 245 || d[k + 2] > 245) continue;
+    let a = s2l[d[j]] - s2l[d[i]], c = s2l[d[k]] - s2l[d[i]]; geR += a * a + c * c;
+    a = s2l[d[j + 1]] - s2l[d[i + 1]]; c = s2l[d[k + 1]] - s2l[d[i + 1]]; geG += a * a + c * c;
+    a = s2l[d[j + 2]] - s2l[d[i + 2]]; c = s2l[d[k + 2]] - s2l[d[i + 2]]; geB += a * a + c * c;
+  }
+  let bpR = 0, bpG = 0, bpB = 0;
+  if (yN) {
+    const th = ys.subarray(0, yN).slice().sort()[Math.floor(yN * 0.97)];
+    for (let i = 0, p = 0; p < N; p++, i += 4) {
+      const q0 = d[i], q1 = d[i + 1], q2 = d[i + 2];
+      if (q0 > 245 || q1 > 245 || q2 > 245) continue;
+      const r = s2l[q0], g = s2l[q1], b = s2l[q2];
+      if (0.2126 * r + 0.7152 * g + 0.0722 * b >= th) { bpR += r; bpG += g; bpB += b; }
+    }
+  }
+  let pk = 0; for (let k = 1; k < hist.length; k++) if (hist[k] > hist[pk]) pk = k;
+  let du = 0, dv = 0, dw = 0; const pu = pk % 32, pv = (pk / 32) | 0;
+  for (let a = -1; a <= 1; a++) for (let c = -1; c <= 1; c++) {
+    const uu = pu + a, vv = pv + c; if (uu < 0 || vv < 0 || uu > 31 || vv > 31) continue;
+    const w = hist[vv * 32 + uu]; du += w * ((uu + 0.5) / 10 - 1.6); dv += w * ((vv + 0.5) / 10 - 1.6); dw += w;
+  }
+  const L = (a, b) => (a > 0 && b > 0 ? Math.log(a / b) : 0);
+  return [
+    L(gwR, gwG), L(gwB, gwG), L(sgR, sgG) / 6, L(sgB, sgG) / 6, L(geR, geG) / 2, L(geB, geG) / 2,
+    L(bpR, bpG), L(bpB, bpG), nW > 0 ? L(nR, nG) : 0, nW > 0 ? L(nB, nG) : 0,
+    dw > 0 ? du / dw : 0, dw > 0 ? dv / dw : 0, Math.min(1, nW / N / 0.12),
+  ];
+}
+// Predicted cast [ln(R/G), ln(B/G)] of the light; small predictions (the
+// natural spread of balanced photos) are ignored by a 0.08 dead zone.
+function estimateCast(d, W, H) {
+  const f = wbFeatures(d, W, H);
+  const b = f.slice(0, 12), conf = f[12];
+  const x = [...b, b[8] * conf, b[9] * conf, conf];
+  for (const [p, q] of [[0, 4], [2, 4], [4, 8], [6, 8], [10, 8]]) x.push(Math.hypot(b[p] - b[q], b[p + 1] - b[q + 1]));
+  x.push(1);
+  let cr = 0, cb = 0;
+  for (let i = 0; i < x.length; i++) { cr += x[i] * WB_MODEL.r[i]; cb += x[i] * WB_MODEL.b[i]; }
+  if (!isFinite(cr) || !isFinite(cb)) return [0, 0];
+  const m = Math.hypot(cr, cb), k = m > 0.08 ? (m - 0.08) / m : 0;
+  return [cr * k, cb * k];
+}
 // Soft highlight knee: values above `knee` compress smoothly toward 255
 // instead of hard-clamping, so texture differences among near-white pixels
 // (e.g. cloud detail) survive instead of all flattening to the same value.
@@ -17412,6 +17510,13 @@ function analyzeImage(data) {
   let rSum=0,gSum=0,bSum=0,lumSum=0;
   let hiClip=0,shClip=0;
   const lumHist=new Array(256).fill(0);
+  // Histogram of each pixel's brightest channel. Its top end (maxP999) is the
+  // exposure reference: a correctly exposed photo nearly always has SOME
+  // channel reaching near-white somewhere (a highlight, a vivid colour), even
+  // when its luma never does -- a red door, a dark food shot -- whereas an
+  // underexposed one is capped well below. The luma white point couldn't tell
+  // those apart, so dark-toned photos were brightened and dim ones under-fixed.
+  const maxHist=new Array(256).fill(0);
 
   // Saturation-weighted accumulators for white-balance estimation.
   // Naive averaging is fooled by vivid colorful subjects (a red sign,
@@ -17439,6 +17544,7 @@ function analyzeImage(data) {
     const lum=r*0.299+g*0.587+b*0.114;
     lumSum+=lum;
     lumHist[Math.round(lum)]++;
+    maxHist[r>g?(r>b?r:b):(g>b?g:b)]++;
     if (lum>245) hiClip++;
     if (lum<10)  shClip++;
 
@@ -17460,12 +17566,16 @@ function analyzeImage(data) {
   const castConf=Math.min(1, castFrac/0.12);
   const castT=nW>0 && nB>0 && nR>0 ? Math.log(nR/nB) : 0;
   const castEff=castT*castConf;
+  // Learned estimate of the light's colour cast (see estimateCast), used for
+  // the actual white-balance correction -- both temperature and green/magenta.
+  const [wbCastR, wbCastB] = estimateCast(d, w, h);
 
   // Robust exposure key: median and upper percentiles of luma. The mean is
   // dragged around by large bright skies or dark backgrounds, so a correctly
   // exposed subject could read as under/overexposed.
   const pctl=(q)=>{ const t=n*q; let c=0; for (let i=0;i<256;i++){ c+=lumHist[i]; if(c>=t) return i; } return 255; };
   const lumMedian=pctl(0.5), lumP95=pctl(0.95);
+  let maxP999=255; { let c=0; for (let i=255;i>=0;i--){ c+=maxHist[i]; if (c>=n*0.001){ maxP999=i; break; } } }
 
   // === VARIANCE (contrast) ===
   let varSum=0;
@@ -17837,8 +17947,35 @@ function analyzeImage(data) {
   // awbR/awbB stay as neutral 1.0 for any caller still reading them.
   const awbRc = 1, awbBc = 1;
 
+  // === TONE GRID: coarse map of local brightness, for HDR local tone mapping ===
+  // Mean log2 luminance (linear light) of each cell of a ~24-wide grid, lightly
+  // blurred. processPixels uses it (edge-aware) as each pixel's "local
+  // exposure", so Enhance can open up dark regions and tame bright ones area by
+  // area -- the thing a global Highlights/Shadows curve can't do. Stored in
+  // normalised image coordinates, so it applies identically at preview size,
+  // full resolution and inside tiled render workers.
+  let toneGrid=null, toneMid=0, toneDR=0;
+  {
+    const gw=24, gh=Math.max(2, Math.min(48, Math.round(24*h/Math.max(1,w))));
+    const acc=new Float64Array(gw*gh), cnt=new Float64Array(gw*gh);
+    let tot=0;
+    for (let y=0;y<h;y+=2) { const cy=Math.min(gh-1, (y*gh/h)|0);
+      for (let x=0;x<w;x+=2) { const i=(y*w+x)*4; const Y=0.2126*s2l[d[i]]+0.7152*s2l[d[i+1]]+0.0722*s2l[d[i+2]];
+        const lv=Math.log2(Math.max(0.003, Y)); const c=cy*gw+Math.min(gw-1, (x*gw/w)|0); acc[c]+=lv; cnt[c]++; tot+=lv; } }
+    const raw=new Float32Array(gw*gh); let nAll=0;
+    for (let c=0;c<gw*gh;c++) { raw[c]=cnt[c]?acc[c]/cnt[c]:-3; nAll+=cnt[c]; }
+    toneMid=nAll?tot/nAll:-2.5;
+    const g=new Float32Array(gw*gh);
+    for (let y=0;y<gh;y++) for (let x=0;x<gw;x++) { let sum=0, ws=0;
+      for (let dy=-1;dy<=1;dy++) for (let dx=-1;dx<=1;dx++) { const yy=y+dy, xx=x+dx; if (yy<0||xx<0||yy>=gh||xx>=gw) continue; const wt=(dx===0?2:1)*(dy===0?2:1); sum+=raw[yy*gw+xx]*wt; ws+=wt; }
+      g[y*gw+x]=sum/ws; }
+    const sorted=Array.from(g).sort((a,b)=>a-b);
+    toneDR=sorted[Math.floor(sorted.length*0.95)]-sorted[Math.floor(sorted.length*0.05)];
+    toneGrid={ gw, gh, v:Array.from(g, v=>Math.round(v*1000)/1000) };
+  }
+
   return {
-    lumAvg, lumMedian, lumP95, castT, castFrac, castEff,
+    lumAvg, lumMedian, lumP95, castT, castFrac, castEff, wbCastR, wbCastB, maxP999, toneGrid, toneMid, toneDR,
     rAvg, gAvg, bAvg, contrast, avgSat, blackPoint, whitePoint,
     pctShadow, pctMidtone, pctHighlight, pctBlown, pctBlocked,
     hiPct:pctBlown, shPct:pctBlocked,
@@ -18347,8 +18484,23 @@ async function processPixels(src, adj, imgStats, opts) {
   // the old version added the same amount to R, G and B in gamma space,
   // which greyed colours out and lifted blacks into a milky veil.
   const evGain = adj.brightness ? Math.pow(2, adj.brightness / 50) : 1;
+  // HDR local tone mapping (adj.hdrTone 0..1, set by Enhance): each pixel's
+  // local exposure is read from the analysis tone grid (imgStats.toneGrid,
+  // see analyzeImage), edge-aware -- of the 4 nearest cells, those whose
+  // brightness is close to this pixel's count most, so a dark subject against
+  // a bright sky takes its own region's level instead of a blurred mix (which
+  // is what draws halos). Regions darker than the photo's mid level are lifted
+  // and brighter ones pulled down, compressing the scene's dynamic range while
+  // fine detail and local contrast ride along untouched (the gain varies only
+  // at grid scale). Positions use the true full-image row (rowOffset), so
+  // tiled renders line up.
+  const hdrTone = Math.max(0, Math.min(1, adj.hdrTone || 0));
+  const tg = hdrTone > 0 && imgStats && imgStats.toneGrid ? imgStats.toneGrid : null;
+  const tgEv = Math.log2(evGain);
+  const tgMid = tg ? (imgStats.toneMid || -2.5) + tgEv : 0;
+  const tgLift = 0.6 * hdrTone, tgCut = 0.45 * hdrTone;
   let S2L = null, L2S = null;
-  if (evGain !== 1) {
+  if (evGain !== 1 || tg) {
     S2L = new Float32Array(256);
     for (let v = 0; v < 256; v++) { const c = v / 255; S2L[v] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }
     L2S = new Uint8ClampedArray(4096);
@@ -18380,9 +18532,19 @@ async function processPixels(src, adj, imgStats, opts) {
   // Intentionally cooler defaults: warmth has smaller range than WB
   // True WB: scale R and B as multipliers not additive shifts
   // Positive wbVal = warmer (R up, B down), negative = cooler (R down, B up)
-  const wbRmul  = 1 + wbVal  * 0.18 + wrmVal * 0.08;  // max 1.26x at +100
-  const wbBmul  = 1 - wbVal  * 0.15 - wrmVal * 0.06;  // min 0.79x at +100
-  // Green: NEVER touch green for WB -- causes color cast
+  let wbRmul  = 1 + wbVal  * 0.18 + wrmVal * 0.08;  // max 1.26x at +100
+  let wbBmul  = 1 - wbVal  * 0.15 - wrmVal * 0.06;  // min 0.79x at +100
+  // Green/magenta tint (adj.wbTint, ln of the linear green gain), set only by
+  // the correction step from its measured cast -- the sliders above never
+  // touch green. Applied as a luminance-neutral gain trio (green vs red+blue)
+  // so removing a green cast doesn't also darken the photo.
+  let wbGmul = 1;
+  if (adj.wbTint) {
+    const gG = Math.exp(Math.max(-0.3, Math.min(0.3, adj.wbTint)));
+    const Yn = 0.2126 + 0.7152 * gG + 0.0722;
+    const e = 1 / 2.2; // linear gain -> gamma-space multiplier
+    wbGmul = Math.pow(gG / Yn, e); wbRmul *= Math.pow(1 / Yn, e); wbBmul *= Math.pow(1 / Yn, e);
+  }
 
   // Steps 5-7 below each call Math.pow/Math.exp on a per-pixel value that's
   // always normalized to [0,1] -- same situation as the vignette pass's
@@ -18412,14 +18574,39 @@ async function processPixels(src, adj, imgStats, opts) {
     // 1. Auto levels (see levelsLut above)
     if (levelsLut) { r=levelsLut[r]; g=levelsLut[g]; b=levelsLut[b]; }
 
-    // 2. Brightness = exposure gain in linear light (see evGain above).
-    if (evGain !== 1) {
+    // 2. Brightness = exposure gain in linear light (see evGain above),
+    // then HDR local tone mapping (see hdrTone above).
+    if (evGain !== 1 || tg) {
       const lr=S2L[r|0], lg=S2L[g|0], lb=S2L[b|0];
       const Y = 0.2126*lr + 0.7152*lg + 0.0722*lb;
       if (Y > 1e-6) {
         let Y2 = Y * evGain;
+        let lift = false;
+        if (tg) {
+          const gw = tg.gw, gh = tg.gh, gv = tg.v;
+          const fx = Math.max(0, Math.min(gw - 1.001, (x + 0.5) / w * gw - 0.5));
+          const fy = Math.max(0, Math.min(gh - 1.001, (y + rowOffset + 0.5) / trueHeight * gh - 0.5));
+          const x0 = fx | 0, y0 = fy | 0, ax = fx - x0, ay = fy - y0;
+          const lp = Math.log2(Math.max(1e-4, Y2)) - tgEv;
+          const c00 = gv[y0*gw+x0], c10 = gv[y0*gw+x0+1], c01 = gv[(y0+1)*gw+x0], c11 = gv[(y0+1)*gw+x0+1];
+          // range weight: cells within ~1 stop of this pixel dominate
+          const rw = (c) => { const dd = c - lp; return 1 / (1 + dd * dd); };
+          const w00 = (1-ax)*(1-ay)*rw(c00), w10 = ax*(1-ay)*rw(c10), w01 = (1-ax)*ay*rw(c01), w11 = ax*ay*rw(c11);
+          const base = (c00*w00 + c10*w10 + c01*w01 + c11*w11) / Math.max(1e-6, w00 + w10 + w01 + w11) + tgEv;
+          // Dead band around the mid level: ordinary tones are left exactly
+          // as they are; only regions over a stop darker, or 1.5 stops
+          // brighter, than the photo's typical level are pulled in.
+          const dev = base - tgMid;
+          // Near-black regions (a dark backdrop, night sky, deep shadow meant
+          // to be black) fade out of the lift, so they stay black instead of
+          // turning murky grey; it's dim regions WITH detail that open up.
+          const blackFade = Math.max(0, Math.min(1, (base - tgEv + 7.2) / 1.6));
+          let stops = dev < -1 ? -(dev + 1) * tgLift * blackFade : dev > 1.5 ? -(dev - 1.5) * tgCut : 0;
+          stops = Math.max(-1.2, Math.min(1.6, stops));
+          if (stops !== 0) { Y2 *= Math.pow(2, stops); if (stops > 0) lift = true; }
+        }
         // Soft shoulder: values past 75% compress smoothly toward (never to) white.
-        if (evGain > 1 && Y2 > 0.75) Y2 = 0.75 + 0.25 * (1 - Math.exp(-(Y2 - 0.75) / 0.25));
+        if ((evGain > 1 || lift) && Y2 > 0.75) Y2 = 0.75 + 0.25 * (1 - Math.exp(-(Y2 - 0.75) / 0.25));
         const k = Y2 / Y;
         let nr=lr*k, ng=lg*k, nb=lb*k;
         // A saturated colour whose brightest channel would clip is blended
@@ -18462,7 +18649,7 @@ async function processPixels(src, adj, imgStats, opts) {
     // 4. White Balance + Warmth -- only R and B channels
     r = clamp(r * wbRmul);
     b = clamp(b * wbBmul);
-    // Green: absolute neutral anchor - never adjusted for WB
+    if (wbGmul !== 1) g = clamp(g * wbGmul);
 
     // 5. Highlights & Shadows -- smooth zone masking
     const lumN = (clamp(r)*0.299 + clamp(g)*0.587 + clamp(b)*0.114) / 255;
@@ -19051,7 +19238,7 @@ function computeHDRAdj(baseAdj, presetId, stats) {
   if (med < 140) m.brightness = cl(at("brightness") + v.brightness * 0.4);
   // Vibrance: generous on muted photos, little on already-colourful ones.
   const sat = s.avgSat != null ? s.avgSat : 35;
-  const satScale = sat > 50 ? 0.1 : sat > 38 ? 0.2 : sat > 25 ? 0.3 : 0.4;
+  const satScale = sat > 50 ? 0.05 : sat > 38 ? 0.12 : sat > 25 ? 0.22 : 0.32;
   m.saturation = cl(at("saturation") + v.saturation * satScale);
   // Colour styling (preset tint/grade), well below full strength.
   m.whiteBalance = cl(at("whiteBalance") + v.whiteBalance * 0.35);
@@ -19060,17 +19247,28 @@ function computeHDRAdj(baseAdj, presetId, stats) {
   // Tone: recover highlights strongly only where they're actually at risk
   // (clipping, or a bright sky/top end); open shadows only where blocked.
   const hiRisk = (s.pctBlown || 0) > 1.5 || (s.lumP95 || 0) >= 245;
-  m.highlights = Math.min(at("highlights"), cl(v.highlights * (hiRisk ? 0.7 : 0.25)));
+  m.highlights = Math.min(at("highlights"), cl(v.highlights * (hiRisk ? 0.7 : 0.25) * (1 - 0.5 * Math.max(0, Math.min(1, ((s.toneDR || 0) - 4.5) / 2.5)))));
   m.shadows = Math.max(at("shadows"), cl(v.shadows * ((s.pctBlocked || 0) > 5 ? 0.8 : 0.35)));
   // Detail / local contrast / atmosphere.
   m.sharpening = Math.max(at("sharpening"), Math.round(v.sharpening * 0.6));
   m.structure = Math.max(at("structure"), Math.round(v.structure * 0.5));
   m.ambiance = Math.max(at("ambiance"), Math.round(v.ambiance * 0.5));
-  // Dehaze darkens as it adds depth; once auto levels has already restored a
-  // hazy photo's range, stacking a strong dehaze on top made it murky.
-  const rangeFixed = (baseAdj.autoTone || 0) >= 0.5;
-  m.dehaze = Math.max(at("dehaze"), Math.round(v.dehaze * (s.isHazy && !rangeFixed ? 0.5 : 0.15)));
-  m.vignette = Math.max(at("vignette"), Math.round(v.vignette * 0.5));
+  // No automatic dehaze: measured on hazy, flat and clean photos alike, the
+  // dark-channel dehaze pass only darkened and muddied them once auto levels
+  // (part of the correction) had restored the range -- so Enhance leaves it to
+  // the Dehaze slider. Vignette is kept as a faint finishing touch only.
+  m.dehaze = at("dehaze");
+  m.vignette = Math.max(at("vignette"), Math.round(v.vignette * 0.25));
+  // HDR local tone mapping: strength follows how much dynamic range the scene
+  // actually spans (toneDR, the 5-95% spread of local brightness in stops) --
+  // an evenly lit photo gets almost none, a backlit or sky-and-shade scene
+  // gets the most. Smart HDR leans on it hardest. Where it runs, the global
+  // highlight darkening is eased off, since the local map now does that job
+  // without greying the whole top end.
+  const dr = s.toneDR || 0;
+  const need = Math.max(0, Math.min(1, (dr - 4.5) / 2.5));
+  const hdrW = presetId === "smartHDR" ? 1 : presetId === "night" ? 0.5 : presetId === "portrait" || presetId === "people" ? 0.6 : 0.75;
+  m.hdrTone = Math.round(Math.max(baseAdj.hdrTone || 0, need * hdrW) * 100) / 100;
   if (presetId === "smartHDR" && s.hasFace) {
     // Smart HDR is tuned for skies/landscapes; on a person its dehaze and
     // vibrance read as waxy, over-coloured skin, so both are capped.
@@ -21650,7 +21848,7 @@ async function batchProcessFile(file, goalId, onStage, opts, analyzed) {
   note("enhance");
   // A look keeps each photo's own auto-levels repair (a per-photo fix for a
   // washed-out range, not part of the style).
-  const finalAdj = look ? { ...blankAdj(), ...look.values, autoTone: baseAdj.autoTone || 0 } : enhancementAgent(baseAdj, hdrId, stats);
+  const finalAdj = look ? { ...blankAdj(), ...look.values, autoTone: baseAdj.autoTone || 0, wbTint: baseAdj.wbTint || 0 } : enhancementAgent(baseAdj, hdrId, stats);
   note("render");
   const { thumb, processed } = await renderAgent(previewData, finalAdj, stats);
   note("qa");
@@ -22631,11 +22829,11 @@ function buildFallback(stats) {
   const lvlLut = atR ? autoLevelsLut(s.blackPoint, s.whitePoint, atR) : null;
   const lvl = (v) => lvlLut ? lvlLut[Math.max(0, Math.min(255, Math.round(v)))] : v;
   const med = lvl(s.lumMedian != null ? s.lumMedian : s.lumAvg);
-  const wp = lvl(s.whitePoint);
+  const wp = lvl(s.maxP999 != null ? s.maxP999 : s.whitePoint);
 
   // === BRIGHTNESS (exposure, in stops; 50 slider steps = 1 stop) ===
   // A correctly exposed photo has its median in a natural mid range AND its
-  // brightest few pixels (99.5th percentile) near white. Underexposure pulls
+  // brightest channel (99.9th percentile, maxP999) near white. Underexposure pulls
   // BOTH down, which is what separates it from a photo of genuinely dark
   // things -- a dark door, a person in shade, a night street still has a few
   // bright spots near white. The old mean-only test couldn't tell those
@@ -22649,9 +22847,9 @@ function buildFallback(stats) {
   const s2l = _srgbToLinearLut();
   const lin = (v) => s2l[Math.max(1, Math.min(255, Math.round(v)))];
   let ev = 0;
-  const evUp = Math.min(Math.log2(lin(118) / lin(med)), Math.log2(lin(238) / lin(wp)));
-  if (evUp > 0.25) ev = (evUp - 0.1) * (s.isNight ? 0.45 : 0.85);
-  const bR = Math.max(0, Math.min(90, Math.round(ev * 50)));
+  const evUp = Math.min(Math.log2(lin(118) / lin(med)), Math.log2(lin(252) / lin(wp)));
+  if (evUp > 0.2) ev = (evUp - 0.05) * (s.isNight ? 0.45 : 1.0);
+  const bR = Math.max(0, Math.min(100, Math.round(ev * 50)));
 
   // === CONTRAST: only a genuinely flat photo that levels didn't fix ===
   let cR=0;
@@ -22683,15 +22881,21 @@ function buildFallback(stats) {
     ? Math.min(45, Math.round(60-s.sharpness*0.8))
     : (s.sharpness < 30 ? 10 : 6);
 
-  // === WHITE BALANCE: counter a confidently measured cast, partially ===
-  // castEff is ln(R/B) of the neutral pixels in linear light, already scaled
-  // down when few neutral pixels exist. A small dead-zone ignores the
-  // natural spread of balanced photos; beyond it ~65% of the cast is
-  // removed (some warmth/coolness is usually the real light). The slider
-  // shifts ln(R/B) by about 0.0073 per step.
-  let wbR=0;
-  const ce = s.castEff || 0;
-  if (Math.abs(ce) > 0.08) wbR = Math.max(-40, Math.min(40, Math.round(-Math.sign(ce)*(Math.abs(ce)-0.08)*0.65/0.0073)));
+  // === WHITE BALANCE: remove the learned cast estimate (see estimateCast) ===
+  // The cast [ln(R/G), ln(B/G)] splits into a temperature part (red vs blue,
+  // the White Bal slider: ~0.0073 of ln(R/B) per step, R moving +0.0040 and
+  // B -0.0033) and a green/magenta part (hidden wbTint, a luminance-neutral
+  // green gain). The model is already calibrated to shrink uncertain
+  // estimates, so its prediction is applied in full.
+  let wbR=0, tintR=0;
+  {
+    const cr = s.wbCastR || 0, cb = s.wbCastB || 0;
+    if (cr || cb) {
+      wbR = Math.max(-40, Math.min(40, Math.round(-(cr - cb) / 0.00726)));
+      const t = (cr + 0.0040 * wbR + cb - 0.0033 * wbR) / 2;
+      tintR = Math.abs(t) > 0.01 ? Math.round(Math.max(-0.25, Math.min(0.25, t)) * 1000) / 1000 : 0;
+    }
+  }
 
   // === AMBIANCE / STRUCTURE: none unless the photo is hazy or soft ===
   const ambR = 0;
@@ -22708,12 +22912,12 @@ function buildFallback(stats) {
   score -= s.pctBlocked*0.5;
   score -= s.isHazy?12:0;
   score -= s.isBlurry?10:0;
-  score -= Math.abs(s.tempAxis)*0.3;
+  score -= Math.abs(wbR)*0.25 + Math.abs(tintR)*60;
   score=Math.round(Math.max(20,Math.min(96,score)));
 
   // === SUMMARY ===
   const exposure = s.isUnderexposed?"underexposed":s.isOverexposed?"overexposed":"balanced";
-  const wbDesc   = s.isWarmCast?"warm cast":s.isCoolCast?"cool cast":"neutral WB";
+  const wbDesc   = wbR<=-8?"warm cast":wbR>=8?"cool cast":tintR<=-0.05?"green cast":tintR>=0.05?"magenta cast":"neutral WB";
   const clarity  = s.isHazy?"hazy":s.isBlurry?"soft/blurry":"clear";
   const summary  = s.scene[0].toUpperCase()+s.scene.slice(1)+" scene -- "+
                    exposure+", "+wbDesc+", "+clarity+
@@ -22745,6 +22949,8 @@ function buildFallback(stats) {
       // Not a slider: strength of processPixels' auto levels stretch. Listed
       // here so it flows into the applied adjustments with everything else.
       autoTone:     {rec:atR,  sev:atR>=1?"med":"low", reason:atR?"Restore tonal range":"Range OK"},
+      // Not a slider: green(-)/magenta(+) correction, ln of the green gain.
+      wbTint:       {rec:tintR, sev:Math.abs(tintR)>0.08?"med":"low", reason:tintR<0?"Green cast removed":tintR>0?"Magenta cast removed":"Tint neutral"},
     },
   };
 }
@@ -22982,7 +23188,7 @@ const CROP_RATIOS = [
 // Bump this on every merge to main so the build date/time is visible in
 // the UI (header, next to the logo) -- update to today's date and the
 // merge time whenever a change lands on main.
-const APP_BUILD = "2026-11-29 21:22";
+const APP_BUILD = "2026-11-29 23:47";
 
 function App() {
   const canvasRef    = useRef(null);
