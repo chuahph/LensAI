@@ -19238,8 +19238,11 @@ function computeHDRAdj(baseAdj, presetId, stats) {
   if (med < 140) m.brightness = cl(at("brightness") + v.brightness * 0.4);
   // Vibrance: generous on muted photos, little on already-colourful ones.
   const sat = s.avgSat != null ? s.avgSat : 35;
-  const satScale = sat > 50 ? 0.05 : sat > 38 ? 0.12 : sat > 25 ? 0.22 : 0.32;
+  const satScale = sat > 55 ? 0.2 : sat > 42 ? 0.4 : sat > 28 ? 0.55 : 0.7;
   m.saturation = cl(at("saturation") + v.saturation * satScale);
+  // Extra punch over the Analyze polish: presets carry no contrast of their
+  // own, so the look adds a little (less on already contrasty scenes).
+  m.contrast = cl(at("contrast") + v.contrast * 0.6 + ((s.contrast || 50) > 65 ? 3 : 10));
   // Colour styling (preset tint/grade), well below full strength.
   m.whiteBalance = cl(at("whiteBalance") + v.whiteBalance * 0.35);
   m.warmth = cl(at("warmth") + v.warmth * 0.35);
@@ -19251,14 +19254,14 @@ function computeHDRAdj(baseAdj, presetId, stats) {
   m.shadows = Math.max(at("shadows"), cl(v.shadows * ((s.pctBlocked || 0) > 5 ? 0.8 : 0.35)));
   // Detail / local contrast / atmosphere.
   m.sharpening = Math.max(at("sharpening"), Math.round(v.sharpening * 0.6));
-  m.structure = Math.max(at("structure"), Math.round(v.structure * 0.5));
-  m.ambiance = Math.max(at("ambiance"), Math.round(v.ambiance * 0.5));
+  m.structure = Math.max(at("structure"), Math.round(at("structure") * 0.5 + v.structure * 0.8));
+  m.ambiance = Math.max(at("ambiance"), Math.round(v.ambiance * 0.8));
   // No automatic dehaze: measured on hazy, flat and clean photos alike, the
   // dark-channel dehaze pass only darkened and muddied them once auto levels
   // (part of the correction) had restored the range -- so Enhance leaves it to
   // the Dehaze slider. Vignette is kept as a faint finishing touch only.
   m.dehaze = at("dehaze");
-  m.vignette = Math.max(at("vignette"), Math.round(v.vignette * 0.25));
+  m.vignette = Math.max(at("vignette"), Math.round(v.vignette * 0.45));
   // HDR local tone mapping: strength follows how much dynamic range the scene
   // actually spans (toneDR, the 5-95% spread of local brightness in stops) --
   // an evenly lit photo gets almost none, a backlit or sky-and-shade scene
@@ -19267,8 +19270,11 @@ function computeHDRAdj(baseAdj, presetId, stats) {
   // without greying the whole top end.
   const dr = s.toneDR || 0;
   const need = Math.max(0, Math.min(1, (dr - 4.5) / 2.5));
-  const hdrW = presetId === "smartHDR" ? 1 : presetId === "night" ? 0.5 : presetId === "portrait" || presetId === "people" ? 0.6 : 0.75;
-  m.hdrTone = Math.round(Math.max(baseAdj.hdrTone || 0, need * hdrW) * 100) / 100;
+  // Every look carries a base amount (Smart HDR the most) so the HDR effect
+  // is visible, plus more the wider the scene's measured range.
+  const hdrBase = presetId === "smartHDR" ? 0.45 : presetId === "nature" || presetId === "urban" ? 0.3 : presetId === "night" ? 0.15 : 0.2;
+  const hdrW = presetId === "smartHDR" ? 0.55 : presetId === "night" ? 0.35 : presetId === "portrait" || presetId === "people" ? 0.35 : 0.5;
+  m.hdrTone = Math.round(Math.min(1, Math.max(baseAdj.hdrTone || 0, hdrBase + need * hdrW)) * 100) / 100;
   if (presetId === "smartHDR" && s.hasFace) {
     // Smart HDR is tuned for skies/landscapes; on a person its dehaze and
     // vibrance read as waxy, over-coloured skin, so both are capped.
@@ -22851,14 +22857,18 @@ function buildFallback(stats) {
   if (evUp > 0.2) ev = (evUp - 0.05) * (s.isNight ? 0.45 : 1.0);
   const bR = Math.max(0, Math.min(100, Math.round(ev * 50)));
 
-  // === CONTRAST: only a genuinely flat photo that levels didn't fix ===
-  let cR=0;
-  if (s.contrast<26 && atR===0) cR=12;
-
-  // === SATURATION: only fix measurably dull or garish colour ===
-  let sR=0;
-  if (s.avgSat<14 && s.pctLowSat>70 && !s.isNight) sR=12;
-  else if (s.avgSat>62) sR=Math.max(-15, -Math.round((s.avgSat-58)*0.5));
+  // === FINISHING POLISH: contrast + vibrance ===
+  // The corrections above make the photo accurate; on their own they leave a
+  // good photo looking unchanged, which reads as "Analyze did nothing". A
+  // moderate, content-aware pop on top -- like a phone's auto-enhance --
+  // gives a visible improvement while staying natural: flatter photos get
+  // more contrast, duller ones more vibrance, already punchy/colourful ones
+  // little or none (and genuinely garish colour is still toned down).
+  let cR = s.contrast<30 ? 24 : s.contrast<45 ? 19 : s.contrast<60 ? 13 : s.contrast<70 ? 7 : 0;
+  if (atR>=0.7) cR=Math.round(cR*0.5); // levels already restored the range
+  if (s.isNight) cR=Math.round(cR*0.5);
+  let sR = s.avgSat<20 ? 34 : s.avgSat<35 ? 28 : s.avgSat<50 ? 20 : s.avgSat<62 ? 9 : -Math.min(15, Math.round((s.avgSat-58)*0.5));
+  if (s.isNight && sR>0) sR=Math.round(sR*0.5);
 
   // === HIGHLIGHTS: recover only real clipping ===
   let hiR=0;
@@ -22899,7 +22909,7 @@ function buildFallback(stats) {
 
   // === AMBIANCE / STRUCTURE: none unless the photo is hazy or soft ===
   const ambR = 0;
-  const strR = s.isBlurry ? 8 : 0;
+  const strR = s.isBlurry ? 8 : s.isNight ? 6 : 16; // light clarity
 
   // === COLOR TONE / FADE: creative grades, left to Enhance ===
   const ctR=0, ctReason="Natural colour kept";
@@ -22930,14 +22940,14 @@ function buildFallback(stats) {
     hdrRec:autoSelectHDR(s),
     adjustments:{
       brightness:   {rec:bR,   sev:sv(bR),   reason:bR>0?"Lift exposure":"Exposure OK"},
-      contrast:     {rec:cR,   sev:sv(cR),   reason:cR>0?"Image is flat":atR>0?"Washed-out range restored (auto levels)":"Contrast OK"},
-      saturation:   {rec:sR,   sev:sv(sR),   reason:sR>0?"Boost muted colours":sR<0?"Tame oversaturation":"Colour natural"},
+      contrast:     {rec:cR,   sev:sv(cR),   reason:atR>0?"Washed-out range restored (auto levels)":cR>=19?"Add depth (flat image)":cR>0?"Light contrast pop":"Contrast OK"},
+      saturation:   {rec:sR,   sev:sv(sR),   reason:sR>=28?"Boost muted colours":sR>0?"Light vibrance":sR<0?"Tame oversaturation":"Colour natural"},
       ambiance:     {rec:ambR, sev:"low",    reason:"Not needed"},
       highlights:   {rec:hiR,  sev:hiR<=-30?"high":hiR<-10?"med":"low", reason:hiR?"Recover blown highlights":"Highlights OK"},
       shadows:      {rec:shR,  sev:sv(shR),  reason:shR?"Open blocked shadows":"Shadows OK"},
       warmth:       {rec:0,    sev:"low",    reason:"Use White Balance instead"},
       sharpening:   {rec:sharpR, sev:sharpR>30?"high":sharpR>8?"med":"low", reason:s.isBlurry?"Image soft":"Light output sharpening"},
-      structure:    {rec:strR, sev:"low",    reason:strR?"Restore texture":"Not needed"},
+      structure:    {rec:strR, sev:"low",    reason:s.isBlurry?"Restore texture":strR?"Light clarity":"Not needed"},
       dehaze:       {rec:dhR,  sev:s.isHazy?"high":"low", reason:s.isHazy?"Haze/fog detected":"No haze detected"},
       whiteBalance: {rec:wbR,  sev:Math.abs(wbR)>12?"high":Math.abs(wbR)>5?"med":"low",
                      reason:wbR<0?"Warm cast ("+wbR+")":wbR>0?"Cool cast (+"+wbR+")":"White balance neutral"},
@@ -22948,6 +22958,8 @@ function buildFallback(stats) {
       fade:         {rec:fdR,  sev:"low",    reason:fdReason},
       // Not a slider: strength of processPixels' auto levels stretch. Listed
       // here so it flows into the applied adjustments with everything else.
+      // Not a slider: light local tone mapping on high-contrast scenes.
+      hdrTone:      {rec:Math.round(Math.max(0, Math.min(1, ((s.toneDR||0)-4.5)/2.5))*0.35*100)/100, sev:"low", reason:"Balance bright and dark areas"},
       autoTone:     {rec:atR,  sev:atR>=1?"med":"low", reason:atR?"Restore tonal range":"Range OK"},
       // Not a slider: green(-)/magenta(+) correction, ln of the green gain.
       wbTint:       {rec:tintR, sev:Math.abs(tintR)>0.08?"med":"low", reason:tintR<0?"Green cast removed":tintR>0?"Magenta cast removed":"Tint neutral"},
@@ -23188,7 +23200,7 @@ const CROP_RATIOS = [
 // Bump this on every merge to main so the build date/time is visible in
 // the UI (header, next to the logo) -- update to today's date and the
 // merge time whenever a change lands on main.
-const APP_BUILD = "2026-11-29 23:47";
+const APP_BUILD = "2026-11-30 00:45";
 
 function App() {
   const canvasRef    = useRef(null);
