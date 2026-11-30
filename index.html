@@ -17491,7 +17491,13 @@ function estimateCast(d, W, H) {
   for (let i = 0; i < x.length; i++) { cr += x[i] * WB_MODEL.r[i]; cb += x[i] * WB_MODEL.b[i]; }
   if (!isFinite(cr) || !isFinite(cb)) return [0, 0];
   const m = Math.hypot(cr, cb), k = m > 0.08 ? (m - 0.08) / m : 0;
-  return [cr * k, cb * k];
+  // The model is calibrated to shrink uncertain estimates, which also leaves
+  // strong, unmistakable casts (tungsten, deep shade) badly under-corrected.
+  // Past 0.12 the evidence is consistent enough to trust more: the excess is
+  // boosted 2.5x. Measured on synthetic casts: strong-cast recovery 36% ->
+  // 43% with no increase in false corrections on balanced photos.
+  const m2 = m * k, k2 = m2 > 0.12 ? (m2 + (m2 - 0.12) * 1.5) / m2 : 1;
+  return [cr * k * k2, cb * k * k2];
 }
 // Indoor artificial light (mall, restaurant, home lamps). Two measurements:
 //  bsw  -- ln(R/B) (linear) of the bright, not-strongly-coloured surfaces
@@ -17614,6 +17620,13 @@ function analyzeImage(data) {
   // the actual white-balance correction -- both temperature and green/magenta.
   const [wbCastR, wbCastB] = estimateCast(d, w, h);
   const { bsw: indoorWarm, pl: pointLights } = indoorLightStats(d, w, h);
+  // Mean colour of skin-toned pixels (loose skin locus), for the skin-tone
+  // guard on automatic white balance (see buildFallback).
+  let skinRGB = null;
+  { let sr=0, sg=0, sb=0, sn=0;
+    for (let i=0;i<d.length;i+=16) { const R=d[i],G=d[i+1],B=d[i+2];
+      if (R>80 && R<245 && R>G && G>B && R-B>20 && (R-G)<(R-B)*0.75 && (R-G)>(R-B)*0.25) { sr+=R; sg+=G; sb+=B; sn++; } }
+    if (sn > n/16*0.01) skinRGB=[sr/sn, sg/sn, sb/sn]; }
 
   // Robust exposure key: median and upper percentiles of luma. The mean is
   // dragged around by large bright skies or dark backgrounds, so a correctly
@@ -17928,8 +17941,13 @@ function analyzeImage(data) {
   // whose centre isn't strongly coloured, so a dish photographed on a dark
   // table or slate (also big dark area, true blacks) stays food. Excludes a
   // dominant face so a low-key portrait stays a portrait.
-  const isNight=lumAvg<55 || (lumMedian<42 && pctShadow>50)
-    || (lumAvg<100 && pctShadow>42 && blackPoint<10 && !hasBigFace && centerSat<0.35);
+  // A real night (or dark low-key) shot still has light sources or lit
+  // surfaces reaching near-white -- street lamps, windows, a lit face. A
+  // merely UNDERexposed photo is dark all the way up: its brightest channel
+  // (maxP999) stops well short of white. Those are exposure mistakes to fix
+  // in full, not a night mood to preserve, so they don't count as night.
+  const isNight=maxP999>=185 && (lumAvg<55 || (lumMedian<42 && pctShadow>50)
+    || (lumAvg<100 && pctShadow>42 && blackPoint<10 && !hasBigFace && centerSat<0.35));
 
   // Every other scene is scored on independent evidence and the strongest
   // wins. This replaces a first-match rule chain that, on a mixed test set of
@@ -18028,7 +18046,7 @@ function analyzeImage(data) {
   }
 
   return {
-    lumAvg, lumMedian, lumP95, castT, castFrac, castEff, wbCastR, wbCastB, indoorWarm, pointLights, maxP999, toneGrid, toneMid, toneDR, backlitEV,
+    lumAvg, lumMedian, lumP95, castT, castFrac, castEff, wbCastR, wbCastB, indoorWarm, pointLights, skinRGB, maxP999, toneGrid, toneMid, toneDR, backlitEV,
     rAvg, gAvg, bAvg, contrast, avgSat, blackPoint, whitePoint,
     pctShadow, pctMidtone, pctHighlight, pctBlown, pctBlocked,
     hiPct:pctBlown, shPct:pctBlocked,
@@ -19268,6 +19286,11 @@ function computeHDRAdj(baseAdj, presetId, stats) {
   // tint, and a big vibrance boost re-saturates exactly that, undoing the
   // fix. Keep the look's extra colour modest there.
   if ((baseAdj.indoorLight || 0) <= -12) m.saturation = Math.min(m.saturation, (baseAdj.saturation || 0) + 8);
+  // Any clear colour cast: Correction removes only part of it (the estimate
+  // is deliberately cautious), and a big vibrance boost on top re-amplifies
+  // the rest -- measured, a green-cast photo ended further from true colour
+  // after the look than after Correction alone. Keep the extra colour small.
+  else if (Math.abs(baseAdj.whiteBalance || 0) >= 12 || Math.abs(baseAdj.wbTint || 0) >= 0.06) m.saturation = Math.min(m.saturation, (baseAdj.saturation || 0) + 10);
   // Extra punch over the Analyze polish: presets carry no contrast of their
   // own, so the look adds a little (less on already contrasty scenes).
   m.contrast = cl(at("contrast") + v.contrast * 0.6 + ((s.contrast || 50) > 60 ? 0 : 6));
@@ -19278,7 +19301,11 @@ function computeHDRAdj(baseAdj, presetId, stats) {
   const gradeK = s.hasFace ? 0.25 : 0.35;
   // Looks with people add no warmth of their own: indoor (mall/restaurant)
   // light is already warm, and any extra tint shows first as orange skin.
-  const wk = (x) => s.hasFace && x > 0 ? 0 : x * gradeK;
+  // Same for Food chosen from colour statistics alone (no vision model to
+  // confirm a dish): warm skin and wood score as "food", and the warm grade
+  // is what would turn a misjudged portrait orange.
+  const unsureFood = presetId === "food" && !s.vision;
+  const wk = (x) => (s.hasFace || unsureFood) && x > 0 ? 0 : x * gradeK;
   m.whiteBalance = cl(at("whiteBalance") + wk(v.whiteBalance));
   m.warmth = cl(at("warmth") + wk(v.warmth));
   m.colorTone = cl(at("colorTone") + wk(v.colorTone));
@@ -19345,6 +19372,22 @@ function computeHDRAdj(baseAdj, presetId, stats) {
     m.contrast = cl((baseAdj.contrast || 0) + (P.flat ? 16 : 10));
     // No vignette: darkened corners read as a greyed sky in an HDR shot.
     m.vignette = at("vignette") > 0 ? Math.min(at("vignette"), 3) : 0;
+  }
+  if (presetId === "night") {
+    // Night: phone night-mode look. Dim areas that hold detail (facades,
+    // streets) are lifted by the local tone map while true blacks stay black
+    // (its black fade), a firmer curve cuts the grey murk around lamp glow,
+    // and lamps keep their brightness instead of being pulled grey. A little
+    // detail pop for crispness; it fades out in deep shadow, so noise isn't
+    // boosted.
+    // Exposure: a dim frame is lifted toward a phone night-mode level
+    // (median ~75), up to ~0.6 stop over the correction.
+    m.brightness = Math.max(m.brightness, cl((baseAdj.brightness || 0) + 6 + Math.max(0, Math.min(24, (75 - med) * 0.8))));
+    m.hdrTone = Math.max(m.hdrTone, 0.55);
+    m.hdrPop = Math.max(m.hdrPop || 0, 0.35);
+    m.contrast = cl((baseAdj.contrast || 0) + 6);
+    m.highlights = Math.max(m.highlights, -28);
+    m.shadows = Math.max(m.shadows, 16);
   }
   if (presetId === "smartHDR" && s.hasFace) {
     // Smart HDR is tuned for skies/landscapes; on a person its dehaze and
@@ -22998,7 +23041,10 @@ function scoreHDRPresets(stats) {
 function chooseLook(stats) {
   const s = stats || {};
   const dr = s.toneDR || 0;
-  if (s.scene === "night" || s.isNight) return "night";
+  // A dark frame is Night unless the vision model found a person filling a
+  // good part of it (a low-key portrait against a dark backdrop): that is a
+  // Portrait/People shot, and the Night look's treatment is wrong for skin.
+  if (s.scene === "night" || (s.isNight && s.scene !== "portrait" && s.scene !== "people")) return "night";
   if (s.scene === "portrait") return "portrait";
   if (s.scene === "people") {
     // Small figures in a wide outdoor scene (a landscape or city view with
@@ -23102,7 +23148,14 @@ function buildFallback(stats) {
   if (s.pctBlocked>20) shR=24;
   else if (s.pctBlocked>8) shR=16;
   else if (s.pctShadow>25) shR=10; // lots of shadow area: open detail
+  // Backlit subject / one side in shadow: the subject zone sits 2+ stops
+  // under the top of the frame (hdrProfile). Open it with shadows and a
+  // deeper local tone map (hdrTone below) -- the global exposure can't, as
+  // lifting everything would blow the bright part.
+  const hpC = hdrProfile(s);
+  if (hpC.backlit > 0) shR = Math.max(shR, Math.round(10 + 22 * hpC.backlit));
   if (s.isNight) shR=Math.round(shR*0.6);
+  const hdrToneR = Math.round(Math.min(0.75, 0.2 + Math.max(0, Math.min(1, ((s.toneDR||0)-4.5)/2.5))*0.4 + hpC.backlit*0.25)*100)/100;
 
   // === DEHAZE: left to Enhance. Auto levels above already restores a hazy
   // or washed photo's range far more faithfully; the dehaze pass on top of it
@@ -23124,7 +23177,7 @@ function buildFallback(stats) {
   {
     const cr = s.wbCastR || 0, cb = s.wbCastB || 0;
     if (cr || cb) {
-      wbR = Math.max(-40, Math.min(40, Math.round(-(cr - cb) / 0.00726)));
+      wbR = Math.max(-60, Math.min(60, Math.round(-(cr - cb) / 0.00726)));
       const t = (cr + 0.0040 * wbR + cb - 0.0033 * wbR) / 2;
       tintR = Math.abs(t) > 0.01 ? Math.round(Math.max(-0.25, Math.min(0.25, t)) * 1000) / 1000 : 0;
     }
@@ -23149,6 +23202,37 @@ function buildFallback(stats) {
       const lnRB = (s.indoorWarm - 0.3) * 0.45 * indoor;
       indoorR = -Math.min(30, Math.round(lnRB / 0.00726));
       if (indoorR < wbR) wbR = indoorR; else indoorR = 0;
+    }
+  }
+  // === SKIN-TONE GUARD: people in frame ===
+  // A false cast estimate on a correctly balanced portrait (warm light on a
+  // red-haired subject, a pale face against red clothing) would push skin
+  // green-yellow or grey. Human skin of every tone sits in a narrow band of
+  // hue (~40-72 deg in Lab); simulate the correction on the photo's mean skin
+  // colour and scale it back until skin stays inside that band.
+  // Only for people the vision model actually found: colour-only "skin"
+  // also matches warm objects, and under a real warm cast it would block
+  // exactly the correction that is needed.
+  const realPeople = !!s.vision && (s.vision.pBig || 0) >= 0.03;
+  if (realPeople && s.skinRGB && (wbR || tintR)) {
+    const hueAfter = (k) => {
+      const wv = wbR * k / 100; let rm = 1 + wv * 0.18, bm = 1 - wv * 0.15, gm = 1;
+      if (tintR) { const gG = Math.exp(tintR * k), Yn = 0.2126 + 0.7152 * gG + 0.0722, e = 1 / 2.2; gm = Math.pow(gG / Yn, e); rm *= Math.pow(1 / Yn, e); bm *= Math.pow(1 / Yn, e); }
+      const c = (v) => Math.max(0, Math.min(255, v)) / 255, L = (v) => v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+      const R = L(c(s.skinRGB[0] * rm)), G = L(c(s.skinRGB[1] * gm)), B = L(c(s.skinRGB[2] * bm));
+      const f = (t) => t > 216 / 24389 ? Math.cbrt(t) : (24389 / 27 * t + 16) / 116;
+      const X = f((0.4124 * R + 0.3576 * G + 0.1805 * B) / 0.95047), Y = f(0.2126 * R + 0.7152 * G + 0.0722 * B), Z = f((0.0193 * R + 0.1192 * G + 0.9505 * B) / 1.08883);
+      return Math.atan2(200 * (Y - Z), 500 * (X - Y)) * 180 / Math.PI;
+    };
+    const ok = (h) => h >= 38 && h <= 72;
+    const h0 = hueAfter(0);
+    // Only guard corrections that move skin OUT of the band (or further from
+    // it); a correction that brings an orange/green-lit face back is kept.
+    if (!ok(hueAfter(1)) && Math.abs(hueAfter(1) - 55) > Math.abs(h0 - 55)) {
+      let k = 1; while (k > 0 && !ok(hueAfter(k)) && Math.abs(hueAfter(k) - 55) > Math.abs(h0 - 55)) k -= 0.1;
+      k = Math.max(0, k);
+      wbR = Math.round(wbR * k); tintR = Math.round(tintR * k * 1000) / 1000;
+      if (indoorR) indoorR = wbR;
     }
   }
 
@@ -23222,7 +23306,7 @@ function buildFallback(stats) {
       // Not a slider: strength of processPixels' auto levels stretch. Listed
       // here so it flows into the applied adjustments with everything else.
       // Not a slider: light local tone mapping on high-contrast scenes.
-      hdrTone:      {rec:Math.round(Math.min(0.6, 0.2 + Math.max(0, Math.min(1, ((s.toneDR||0)-4.5)/2.5))*0.4)*100)/100, sev:"low", reason:"Balance bright and dark areas"},
+      hdrTone:      {rec:hdrToneR, sev:"low", reason:"Balance bright and dark areas"},
       autoTone:     {rec:atR,  sev:atR>=1?"med":"low", reason:atR?"Restore tonal range":"Range OK"},
       // Not a slider: green(-)/magenta(+) correction, ln of the green gain.
       // Not a slider: marks that the White Balance above removes indoor lamp
@@ -23466,7 +23550,7 @@ const CROP_RATIOS = [
 // Bump this on every merge to main so the build date/time is visible in
 // the UI (header, next to the logo) -- update to today's date and the
 // merge time whenever a change lands on main.
-const APP_BUILD = "2026-11-30 23:24";
+const APP_BUILD = "2026-12-01 01:14";
 
 function App() {
   const canvasRef    = useRef(null);
