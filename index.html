@@ -17999,7 +17999,7 @@ function analyzeImage(data) {
   // area -- the thing a global Highlights/Shadows curve can't do. Stored in
   // normalised image coordinates, so it applies identically at preview size,
   // full resolution and inside tiled render workers.
-  let toneGrid=null, toneMid=0, toneDR=0;
+  let toneGrid=null, toneMid=0, toneDR=0, backlitEV=0;
   {
     const gw=24, gh=Math.max(2, Math.min(48, Math.round(24*h/Math.max(1,w))));
     const acc=new Float64Array(gw*gh), cnt=new Float64Array(gw*gh);
@@ -18017,10 +18017,18 @@ function analyzeImage(data) {
     const sorted=Array.from(g).sort((a,b)=>a-b);
     toneDR=sorted[Math.floor(sorted.length*0.95)]-sorted[Math.floor(sorted.length*0.05)];
     toneGrid={ gw, gh, v:Array.from(g, v=>Math.round(v*1000)/1000) };
+    // Backlight: how many stops the subject zone (centre / lower-middle,
+    // where people and main subjects sit) is darker than the top of the
+    // frame (sky, windows, lights). Smart HDR lifts the subject harder when
+    // it is clearly backlit.
+    let sc=0, sn=0, tp=0, tn=0;
+    for (let y=0;y<gh;y++) for (let x=0;x<gw;x++) { const v=g[y*gw+x], fx=(x+0.5)/gw, fy=(y+0.5)/gh;
+      if (fy<0.3) { tp+=v; tn++; } else if (fx>0.25&&fx<0.75&&fy>0.35&&fy<0.9) { sc+=v; sn++; } }
+    backlitEV = tn&&sn ? Math.round((tp/tn - sc/sn)*100)/100 : 0;
   }
 
   return {
-    lumAvg, lumMedian, lumP95, castT, castFrac, castEff, wbCastR, wbCastB, indoorWarm, pointLights, maxP999, toneGrid, toneMid, toneDR,
+    lumAvg, lumMedian, lumP95, castT, castFrac, castEff, wbCastR, wbCastB, indoorWarm, pointLights, maxP999, toneGrid, toneMid, toneDR, backlitEV,
     rAvg, gAvg, bAvg, contrast, avgSat, blackPoint, whitePoint,
     pctShadow, pctMidtone, pctHighlight, pctBlown, pctBlocked,
     hiPct:pctBlown, shPct:pctBlocked,
@@ -18438,7 +18446,7 @@ async function processPixels(src, adj, imgStats, opts) {
   // dramatic local contrast rather than the gentle Correction. The detail is
   // soft-limited before boosting so large bright/dark boundaries don't halo.
   const hdrPop = Math.max(0, Math.min(1, adj.hdrPop || 0));
-  const popK = 0.55 * hdrPop;
+  const popK = 0.72 * hdrPop;
   let S2L = null, L2S = null;
   if (evGain !== 1 || tg) {
     S2L = new Float32Array(256);
@@ -18550,7 +18558,7 @@ async function processPixels(src, adj, imgStats, opts) {
             const ad = Math.abs(dev) - 0.25;
             if (ad > 0) {
               const ck = Math.min(1, hdrTone * 1.6);
-              const hs = (dev < 0 ? ad * 0.75 * hdrPop * blackFade : -ad * 0.22 * hdrPop) * ck;
+              const hs = (dev < 0 ? ad * 0.85 * hdrPop * blackFade : -ad * 0.2 * hdrPop) * ck;
               if (Math.abs(hs) > Math.abs(stops)) stops = hs;
             }
           }
@@ -18564,7 +18572,16 @@ async function processPixels(src, adj, imgStats, opts) {
             // within ~0.05 stop) so flat sky doesn't turn grainy.
             const ng = Math.max(0, Math.min(1, (Math.abs(dt) - 0.06) / 0.14));
             const pf = Math.max(0, Math.min(1, (lp + 7) / 2)) * ng * ng * (3 - 2 * ng);
-            stops += dl * popK * pf;
+            let ps = dl * popK * pf;
+            // Brightening is capped by the headroom this pixel's brightest
+            // channel has left: past white, a saturated colour (a yellow
+            // facade, a red roof) gets blended toward white and bleaches.
+            if (ps > 0) {
+              const mxl = (lr > lg ? (lr > lb ? lr : lb) : (lg > lb ? lg : lb)) * evGain * Math.pow(2, stops);
+              const room = Math.log2(0.92 / Math.max(1e-4, mxl));
+              ps = Math.min(ps, Math.max(0, room * 0.6));
+            }
+            stops += ps;
           }
           if (stops !== 0) { Y2 *= Math.pow(2, stops); if (stops > 0) lift = true; }
         }
@@ -19181,6 +19198,41 @@ function imageDataToCanvas(imageData) {
 // unattended Batch Agent below, so the two never drift out of sync.
 // contrast/fade stay excluded from presets, same reasoning as elsewhere:
 // they're left for the user's own slider control.
+// Reads what kind of lighting problem a photo has, from the measured stats
+// plus (when available) the vision model's view of what is in the frame.
+// Returns a 0..1 `need` for HDR treatment and the situation flags Smart HDR
+// adapts to, with a short human-readable list of why.
+//   wide  -- the scene's light spans many stops (sky + shade, sun + shadow)
+//   backlit -- the subject zone is clearly darker than the top of the frame
+//   sky   -- a sky to protect / deepen (bright, washed or blown)
+//   flat  -- hazy / overcast / low-range: needs local contrast, not compression
+//   dim   -- low light: shadows are noisy, so detail pop is held back
+function hdrProfile(stats) {
+  const s = stats || {}, v = s.vision || null;
+  const dr = s.toneDR || 0, blown = s.pctBlown || 0, blocked = s.pctBlocked || 0;
+  const cl01 = (x) => Math.max(0, Math.min(1, x));
+  const wide = cl01((dr - 3.5) / 3);
+  // An ordinary sky sits ~1-1.5 stops above the ground; a true backlit
+  // subject is 2+ stops under the top of the frame.
+  const backlit = cl01(((s.backlitEV || 0) - 1.6) / 1.2);
+  const sky = s.hasSky ? cl01(0.4 + (s.isWashedSky ? 0.3 : 0) + blown / 10 + (s.skyRatio || 0)) : 0;
+  const flat = !s.isNight && (s.isHazy || (dr < 2.2 && (s.contrast || 50) < 40)) ? 1 : 0;
+  const dim = !s.isNight && (s.lumMedian != null ? s.lumMedian : s.lumAvg || 120) < 70 ? 1 : 0;
+  const clip = cl01(blown / 6 + Math.max(0, blocked - 5) / 20);
+  // Landscape / cityscape content (vision) is where HDR pays off most.
+  const scenic = v ? cl01((v.land || 0) * 1.5 + (v.build || 0) + (v.vehicle || 0) * 0.5) : (s.hasSky ? 0.5 : 0.2);
+  let need = Math.max(wide, backlit * 0.9, clip, flat ? 0.45 : 0) * 0.7 + Math.max(sky, scenic) * 0.3;
+  if (s.isNight) need *= 0.5;
+  need = Math.round(cl01(need) * 100) / 100;
+  const why = [];
+  if (wide > 0.3) why.push("wide light range");
+  if (backlit > 0.3) why.push("backlit subject");
+  if (clip > 0.5) why.push(blown > 3 ? "blown highlights" : "blocked shadows");
+  if (sky > 0.5) why.push("bright sky");
+  if (flat) why.push(s.isHazy ? "haze" : "flat light");
+  if (dim) why.push("low light");
+  return { need, wide, backlit, sky, flat, dim, clip, scenic, why };
+}
 function computeHDRAdj(baseAdj, presetId, stats) {
   const p = HDR_PRESETS.find(h => h.id === presetId);
   if (!p) return baseAdj;
@@ -19215,7 +19267,7 @@ function computeHDRAdj(baseAdj, presetId, stats) {
   // deliberately left behind sits on walls, ceilings and skin as a faint
   // tint, and a big vibrance boost re-saturates exactly that, undoing the
   // fix. Keep the look's extra colour modest there.
-  if ((baseAdj.whiteBalance || 0) <= -12) m.saturation = Math.min(m.saturation, (baseAdj.saturation || 0) + 8);
+  if ((baseAdj.indoorLight || 0) <= -12) m.saturation = Math.min(m.saturation, (baseAdj.saturation || 0) + 8);
   // Extra punch over the Analyze polish: presets carry no contrast of their
   // own, so the look adds a little (less on already contrasty scenes).
   m.contrast = cl(at("contrast") + v.contrast * 0.6 + ((s.contrast || 50) > 60 ? 0 : 6));
@@ -19264,27 +19316,42 @@ function computeHDRAdj(baseAdj, presetId, stats) {
   const smartAmt = 0.3 + 0.7 * Math.max(0, Math.min(1, (dr - 2.5) / 3));
   m.hdrTone = Math.round(Math.min(1, Math.max(baseAdj.hdrTone || 0, presetId === "smartHDR" ? smartAmt : hdrBase + need * hdrW)) * 100) / 100;
   if (presetId === "smartHDR") {
-    // Smart HDR must look clearly different from plain Correction: a minimum
-    // tone-mapping depth, strong detail pop (hdrPop, see processPixels), and
-    // firmer shadow/highlight recovery + clarity than the other looks.
-    // A flat, hazy scene (little measured range) gets mostly the detail pop:
-    // evening out a range it doesn't have only greys it further.
-    const flat = dr < 3;
-    m.hdrTone = Math.max(m.hdrTone, flat ? 0.3 : 0.55);
-    m.hdrPop = s.hasFace ? 0.35 : s.isBlurry ? 0.55 : 0.75;
-    m.shadows = Math.max(m.shadows, flat ? 10 : 24);
-    m.highlights = Math.min(m.highlights, flat ? -20 : -35);
-    m.structure = Math.max(m.structure, s.isBlurry ? 26 : 32);
-    // Global contrast stays near the correction's: it would push the opened
-    // shadows straight back down. The punch comes from the local detail pop.
-    m.contrast = cl((baseAdj.contrast || 0) + 6);
+    // Smart HDR adapts to the photo's lighting situation (hdrProfile) and is
+    // deliberately strong: deep range compression, a detail pop that makes
+    // clouds, water and textures stand out, firm shadow/highlight recovery
+    // and clarity -- the phone "HDR" look, clearly beyond plain Correction.
+    //  - wide range / backlit: deepest compression, shadows lifted hardest
+    //  - bright sky: highlights pulled down further so clouds keep shape
+    //  - flat / hazy: little compression (there is no range to spare), more
+    //    local contrast, clarity and colour instead
+    //  - low light: detail pop held back so shadow noise isn't amplified
+    //  - people: everything a notch softer so skin stays natural
+    const P = hdrProfile(s);
+    const face = !!s.hasFace;
+    m.hdrTone = Math.round(Math.max(m.hdrTone, Math.min(1, P.flat ? 0.35 : 0.6 + 0.4 * Math.max(P.wide, P.backlit, P.clip))) * 100) / 100;
+    m.hdrPop = face ? 0.5 : s.isBlurry ? 0.55 : P.dim ? 0.6 : P.flat ? 0.85 : 0.9;
+    m.shadows = Math.max(m.shadows, P.flat ? 8 : Math.round(22 + 18 * Math.max(P.wide, P.backlit) + (P.backlit > 0.5 ? 8 : 0)));
+    // Highlights are pulled hard only where they are actually clipped or the
+    // range is wide; pulling an unclipped sky down just greys the clouds.
+    m.highlights = Math.min(m.highlights, P.flat ? -12 : -Math.round(16 + 36 * P.clip + 10 * P.wide));
+    m.structure = Math.max(m.structure, s.isBlurry ? 30 : P.dim ? 30 : face ? 32 : 42);
+    // Colour: HDR results read as rich; muted scenes get the most.
+    if (!face && !((baseAdj.indoorLight || 0) <= -12)) {
+      const satAdd = sat < 25 ? 32 : sat < 40 ? 24 : sat < 55 ? 14 : 4;
+      m.saturation = Math.max(m.saturation, Math.min(60, (baseAdj.saturation || 0) + satAdd));
+    }
+    // Global contrast stays near the correction's (it would push the opened
+    // shadows straight back down); a flat scene gets a firmer curve.
+    m.contrast = cl((baseAdj.contrast || 0) + (P.flat ? 16 : 10));
+    // No vignette: darkened corners read as a greyed sky in an HDR shot.
+    m.vignette = at("vignette") > 0 ? Math.min(at("vignette"), 3) : 0;
   }
   if (presetId === "smartHDR" && s.hasFace) {
     // Smart HDR is tuned for skies/landscapes; on a person its dehaze and
     // vibrance read as waxy, over-coloured skin, so both are capped.
-    m.saturation = Math.min(m.saturation, Math.max(baseAdj.saturation || 0, 15));
+    m.saturation = Math.min(m.saturation, Math.max(baseAdj.saturation || 0, 18));
     m.dehaze = Math.min(m.dehaze, 10);
-    m.highlights = Math.max(m.highlights, -25);
+    m.highlights = Math.max(m.highlights, -35);
   }
   return m;
 }
@@ -22933,10 +23000,19 @@ function chooseLook(stats) {
   const dr = s.toneDR || 0;
   if (s.scene === "night" || s.isNight) return "night";
   if (s.scene === "portrait") return "portrait";
-  if (s.scene === "people") return "people";
+  if (s.scene === "people") {
+    // Small figures in a wide outdoor scene (a landscape or city view with
+    // people in it) are a scenery shot: Smart HDR (face-safe) treats the
+    // sky and light better than the People look. Needs the vision model to
+    // confirm the people are small.
+    const v = s.vision;
+    if (v && v.pBig < 0.06 && s.hasSky && hdrProfile(s).need >= 0.55) return "smartHDR";
+    return "people";
+  }
   if (s.scene === "food") return "food";
   if (s.lumAvg > 175 && s.avgSat < 24 && s.pctHighlight > 55 && !s.isStructured) return "snow";
-  const needsHDR = dr >= 5 || s.isWashedSky || s.isHazy || (s.pctBlown || 0) > 3 || ((s.pctBlocked || 0) > 12 && (s.pctBlown || 0) > 1.5);
+  const P = hdrProfile(s);
+  const needsHDR = P.need >= 0.45 || dr >= 5 || s.isWashedSky || s.isHazy || (s.pctBlown || 0) > 3 || ((s.pctBlocked || 0) > 12 && (s.pctBlown || 0) > 1.5);
   if (s.scene === "urban") return needsHDR && (dr >= 5.5 || s.hasSky) ? "smartHDR" : "urban";
   if (s.isWarmCast && (s.tempAxis || 0) > 22 && !s.isOverexposed) return "golden";
   return needsHDR ? "smartHDR" : "nature";
@@ -23085,14 +23161,32 @@ function buildFallback(stats) {
   const fdR=0, fdReason="No fade";
 
   // === QUALITY SCORE ===
-  // Penalise blown, blocked, haze, blur
-  let score=78;
-  score -= s.pctBlown*1.5;
-  score -= s.pctBlocked*0.5;
-  score -= s.isHazy?12:0;
-  score -= s.isBlurry?10:0;
-  score -= Math.abs(wbR)*0.25 + Math.abs(tintR)*60;
-  score=Math.round(Math.max(20,Math.min(96,score)));
+  // Four photographic qualities, each 0-100, judged the way an editor would:
+  //  exposure -- is the subject level right (median vs mid-key, in stops) and
+  //              is anything blown or blocked
+  //  light    -- how well the tonal range is used: haze/flat range, harsh
+  //              range (backlight, sky vs shade) the camera couldn't hold
+  //  colour   -- colour casts (temperature, tint, indoor lamp light) and
+  //              dull or garish saturation
+  //  detail   -- sharpness / softness
+  // The overall score weights them (exposure and light matter most) and lets
+  // the weakest one pull it down, since one bad flaw ruins a photo even when
+  // the rest is fine.
+  const clip100 = (x) => Math.round(Math.max(0, Math.min(100, x)));
+  const medRaw = s.lumMedian != null ? s.lumMedian : s.lumAvg;
+  const evOff = Math.log2(Math.max(1e-4, lin(Math.max(8, medRaw))) / lin(118));
+  const qExposure = clip100(100 - Math.max(0, Math.abs(evOff) - 0.35) * (s.isNight ? 14 : 32)
+    - Math.max(0, s.pctBlown - 1) * 3.5 - Math.max(0, s.pctBlocked - 4) * 1.2);
+  const hp = hdrProfile(s);
+  const qLight = clip100(100 - Math.max(0, 185 - toneRange) * (s.isNight ? 0.1 : 0.35)
+    - (s.isHazy ? 12 : 0) - hp.wide * 18 - hp.backlit * 20 - (s.contrast < 30 ? 10 : 0));
+  const castMag = Math.abs(wbR) + Math.abs(tintR) * 150;
+  const qColour = clip100(100 - castMag * 1.3 - Math.max(0, 18 - s.avgSat) * 1.0 - Math.max(0, s.avgSat - 68) * 1.5);
+  const qDetail = clip100(s.isBlurry ? 45 + s.sharpness * 1.2 : 70 + Math.min(30, s.sharpness * 0.5));
+  const parts = { exposure: qExposure, light: qLight, colour: qColour, detail: qDetail };
+  const wAvg = qExposure * 0.3 + qLight * 0.25 + qColour * 0.25 + qDetail * 0.2;
+  const worst = Math.min(qExposure, qLight, qColour, qDetail);
+  let score = Math.round(Math.max(15, Math.min(98, wAvg * 0.75 + worst * 0.25)));
 
   // === SUMMARY ===
   const exposure = s.isUnderexposed?"underexposed":s.isOverexposed?"overexposed":"balanced";
@@ -23105,7 +23199,7 @@ function buildFallback(stats) {
   const sv=v=>Math.abs(v)>=20?"high":Math.abs(v)>=8?"med":"low";
 
   return {
-    scene:s.scene, overallScore:score, summary,
+    scene:s.scene, overallScore:score, scoreParts:parts, hdrWhy:hp.why, hdrNeed:hp.need, summary,
     hdrRec:autoSelectHDR(s),
     adjustments:{
       brightness:   {rec:bR,   sev:sv(bR),   reason:bR>0?"Lift exposure":"Exposure OK"},
@@ -23131,6 +23225,9 @@ function buildFallback(stats) {
       hdrTone:      {rec:Math.round(Math.min(0.6, 0.2 + Math.max(0, Math.min(1, ((s.toneDR||0)-4.5)/2.5))*0.4)*100)/100, sev:"low", reason:"Balance bright and dark areas"},
       autoTone:     {rec:atR,  sev:atR>=1?"med":"low", reason:atR?"Restore tonal range":"Range OK"},
       // Not a slider: green(-)/magenta(+) correction, ln of the green gain.
+      // Not a slider: marks that the White Balance above removes indoor lamp
+      // light, so the looks keep their added colour modest (computeHDRAdj).
+      indoorLight:  {rec:indoorR, sev:"low", reason:indoorR?"Indoor warm light removed":"No indoor cast"},
       wbTint:       {rec:tintR, sev:Math.abs(tintR)>0.08?"med":"low", reason:tintR<0?"Green cast removed":tintR>0?"Magenta cast removed":"Tint neutral"},
     },
   };
@@ -24411,7 +24508,7 @@ return (React.createElement("div",{style:{display:"flex",flexDirection:"column",
           )),myPresets.length>0&&React.createElement("span",{style:{fontSize:11,fontWeight:800,letterSpacing:"0.12em",textTransform:"uppercase",color:"var(--faint)",flexShrink:0,marginLeft:6}},"Mine"),myPresets.map(p=>(
             React.createElement("button",{key:"my-"+p.id,className:"hpill",onClick:()=>applyMyPreset(p),disabled:!img,style:{flexShrink:0,padding:"5px 12px",borderRadius:20,border:"1px solid var(--accent)",background:"var(--accent-soft)",color:"var(--accent-text)",fontSize:12,fontWeight:600,cursor:img?"pointer":"not-allowed",fontFamily:"inherit",whiteSpace:"nowrap"}},p.name)
           )))),presetsOpen&&renderPresetsSheet(),exportOpen&&img&&renderExportSheet(),modal&&analysis&&(
-        React.createElement("div",{style:{position:"fixed",inset:0,background:"rgba(0,0,0,0.82)",backdropFilter:"blur(12px)",display:"flex",alignItems:"flex-end",zIndex:50,animation:"fadeIn 0.2s",paddingBottom:"env(safe-area-inset-bottom)"},onClick:e=>{if(e.target===e.currentTarget){clearTimeout(modalAutoCloseRef.current);setModal(false);}}},React.createElement("div",{style:{background:"var(--sheet)",borderRadius:"22px 22px 0 0",borderTop:"1px solid "+BORD,boxShadow:"0 -16px 48px rgba(0,0,0,0.55)",width:"100%",maxHeight:"calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 28px)",overflowY:"auto",animation:"slideUp 0.3s ease-out"}},React.createElement("div",{onClick:()=>{clearTimeout(modalAutoCloseRef.current);setModal(false);},style:{width:48,height:4,borderRadius:2,background:"rgba(255,255,255,0.25)",margin:"12px auto 14px",cursor:"pointer"}}),React.createElement("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"flex-start",padding:"0 16px 12px",borderBottom:"1px solid "+BORD,gap:10}},React.createElement("div",{style:{flex:1,marginRight:12}},React.createElement("div",{style:{fontFamily:"'Space Grotesk',system-ui",fontWeight:800,fontSize:18,marginBottom:5}},"Photo Analysis"),React.createElement("div",{style:{fontSize:12,color:"var(--muted2)",lineHeight:1.5}},analysis.summary)),React.createElement("div",{style:{flexShrink:0}},React.createElement("div",{style:{display:"flex",alignItems:"baseline",gap:1}},React.createElement("span",{style:{fontFamily:"'Space Grotesk',system-ui",fontWeight:800,fontSize:34,color:"var(--accent-text)",lineHeight:1}},analysis.overallScore),React.createElement("span",{style:{fontSize:13,color:"var(--faint)",fontWeight:600}},"/100")),React.createElement("div",{style:{fontSize:12,color:"var(--faint)",textAlign:"right"}},"quality")),React.createElement("button",{onClick:()=>{clearTimeout(modalAutoCloseRef.current);setModal(false);},"aria-label":"Close",style:{flexShrink:0,width:44,height:44,marginRight:-6,borderRadius:"50%",border:"1px solid "+BORD,background:"var(--tint)",color:"var(--text2)",fontSize:22,lineHeight:1,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center"}},"×")),imgStats&&React.createElement("div",{style:{padding:"10px 14px 0"}},React.createElement("div",{style:{fontSize:11,fontWeight:800,letterSpacing:"0.1em",textTransform:"uppercase",color:"var(--faint)",marginBottom:6}},"Original Photo Conditions"),React.createElement("div",{style:{display:"flex",gap:4,flexWrap:"wrap",marginBottom:8}},imgStats.isUnderexposed&&React.createElement(Flag,{color:"#fbbf24"},"Underexposed"),imgStats.isOverexposed&&React.createElement(Flag,{color:"#fbbf24"},"Overexposed"),imgStats.isHazy&&React.createElement(Flag,{color:"#fbbf24"},"Haze"),imgStats.isBlurry&&React.createElement(Flag,{color:"#fbbf24"},"Soft/blurry"),imgStats.hasSky&&React.createElement(Flag,{color:"#60a5fa"},"Sky"),imgStats.isWarm&&React.createElement(Flag,{color:"#fb923c"},"Warm cast"),imgStats.isCool&&React.createElement(Flag,{color:"#818cf8"},"Cool cast"),imgStats.hasFace&&React.createElement(Flag,{color:"#34d399"},"Face detected")),React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr 1fr 1fr",gap:8,background:"var(--sheet)",border:"1px solid "+BORD,boxShadow:"0 3px 10px rgba(0,0,0,0.3)",borderRadius:10,padding:"9px 11px"}},[
+        React.createElement("div",{style:{position:"fixed",inset:0,background:"rgba(0,0,0,0.82)",backdropFilter:"blur(12px)",display:"flex",alignItems:"flex-end",zIndex:50,animation:"fadeIn 0.2s",paddingBottom:"env(safe-area-inset-bottom)"},onClick:e=>{if(e.target===e.currentTarget){clearTimeout(modalAutoCloseRef.current);setModal(false);}}},React.createElement("div",{style:{background:"var(--sheet)",borderRadius:"22px 22px 0 0",borderTop:"1px solid "+BORD,boxShadow:"0 -16px 48px rgba(0,0,0,0.55)",width:"100%",maxHeight:"calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 28px)",overflowY:"auto",animation:"slideUp 0.3s ease-out"}},React.createElement("div",{onClick:()=>{clearTimeout(modalAutoCloseRef.current);setModal(false);},style:{width:48,height:4,borderRadius:2,background:"rgba(255,255,255,0.25)",margin:"12px auto 14px",cursor:"pointer"}}),React.createElement("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"flex-start",padding:"0 16px 12px",borderBottom:"1px solid "+BORD,gap:10}},React.createElement("div",{style:{flex:1,marginRight:12}},React.createElement("div",{style:{fontFamily:"'Space Grotesk',system-ui",fontWeight:800,fontSize:18,marginBottom:5}},"Photo Analysis"),React.createElement("div",{style:{fontSize:12,color:"var(--muted2)",lineHeight:1.5}},analysis.summary),analysis.scoreParts&&React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"6px 12px",marginTop:9}},[["exposure","Exposure"],["light","Light & range"],["colour","Colour"],["detail","Detail"]].map(([k,lab])=>{const v=analysis.scoreParts[k];const c=v>=80?"#34d399":v>=60?"#fbbf24":"#f87171";return React.createElement("div",{key:k},React.createElement("div",{style:{display:"flex",justifyContent:"space-between",fontSize:11,color:"var(--muted2)",marginBottom:3}},React.createElement("span",null,lab),React.createElement("span",{style:{fontWeight:700,color:c}},v)),React.createElement("div",{style:{height:4,borderRadius:2,background:"var(--tint)",overflow:"hidden"}},React.createElement("div",{style:{width:v+"%",height:"100%",background:c,borderRadius:2}})));})),analysis.hdrWhy&&analysis.hdrWhy.length>0&&React.createElement("div",{style:{fontSize:11,color:"var(--faint)",marginTop:7}},"Lighting: ",analysis.hdrWhy.join(", "))),React.createElement("div",{style:{flexShrink:0}},React.createElement("div",{style:{display:"flex",alignItems:"baseline",gap:1}},React.createElement("span",{style:{fontFamily:"'Space Grotesk',system-ui",fontWeight:800,fontSize:34,color:"var(--accent-text)",lineHeight:1}},analysis.overallScore),React.createElement("span",{style:{fontSize:13,color:"var(--faint)",fontWeight:600}},"/100")),React.createElement("div",{style:{fontSize:12,color:"var(--faint)",textAlign:"right"}},"quality")),React.createElement("button",{onClick:()=>{clearTimeout(modalAutoCloseRef.current);setModal(false);},"aria-label":"Close",style:{flexShrink:0,width:44,height:44,marginRight:-6,borderRadius:"50%",border:"1px solid "+BORD,background:"var(--tint)",color:"var(--text2)",fontSize:22,lineHeight:1,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center"}},"×")),imgStats&&React.createElement("div",{style:{padding:"10px 14px 0"}},React.createElement("div",{style:{fontSize:11,fontWeight:800,letterSpacing:"0.1em",textTransform:"uppercase",color:"var(--faint)",marginBottom:6}},"Original Photo Conditions"),React.createElement("div",{style:{display:"flex",gap:4,flexWrap:"wrap",marginBottom:8}},imgStats.isUnderexposed&&React.createElement(Flag,{color:"#fbbf24"},"Underexposed"),imgStats.isOverexposed&&React.createElement(Flag,{color:"#fbbf24"},"Overexposed"),imgStats.isHazy&&React.createElement(Flag,{color:"#fbbf24"},"Haze"),imgStats.isBlurry&&React.createElement(Flag,{color:"#fbbf24"},"Soft/blurry"),imgStats.hasSky&&React.createElement(Flag,{color:"#60a5fa"},"Sky"),imgStats.isWarm&&React.createElement(Flag,{color:"#fb923c"},"Warm cast"),imgStats.isCool&&React.createElement(Flag,{color:"#818cf8"},"Cool cast"),imgStats.hasFace&&React.createElement(Flag,{color:"#34d399"},"Face detected")),React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr 1fr 1fr",gap:8,background:"var(--sheet)",border:"1px solid "+BORD,boxShadow:"0 3px 10px rgba(0,0,0,0.3)",borderRadius:10,padding:"9px 11px"}},[
                   {label:"Brightness",value:Math.round(imgStats.lumAvg)+"/255",note:imgStats.isUnderexposed?"underexposed":imgStats.isOverexposed?"overexposed":"balanced"},
                   {label:"Contrast",value:Math.round(imgStats.contrast),note:imgStats.contrast<35?"flat":imgStats.contrast>65?"high":"normal"},
                   {label:"Highlights",value:imgStats.pctBlown.toFixed(1)+"%",note:imgStats.pctBlown>5?"blown":"clean"},
