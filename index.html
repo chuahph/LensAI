@@ -17493,6 +17493,50 @@ function estimateCast(d, W, H) {
   const m = Math.hypot(cr, cb), k = m > 0.08 ? (m - 0.08) / m : 0;
   return [cr * k, cb * k];
 }
+// Indoor artificial light (mall, restaurant, home lamps). Two measurements:
+//  bsw  -- ln(R/B) (linear) of the bright, not-strongly-coloured surfaces
+//          (top quarter of luminance, HSV sat < 0.5, unclipped): the walls,
+//          ceilings, floors and shirts that a warm lamp tints yellow/orange.
+//  pl   -- share of upper-frame grid cells holding a small clipped light
+//          source (ceiling spots, downlights, lamps) without being a large
+//          blown area (sky, window).
+// Warm CONTENT (food, skin, wood, golden flowers) can give a high bsw on its
+// own, so bsw alone can't tell lamp light from a warm subject; requiring the
+// visible light sources as well is what separates them (see buildFallback).
+function indoorLightStats(d, W, H) {
+  const s2l = _srgbToLinearLut();
+  const hist = new Uint32Array(256);
+  const step = W * H > 600000 ? 2 : 1;
+  for (let y = 0; y < H; y += step) for (let x = 0; x < W; x += step) {
+    const i = (y * W + x) * 4, r = d[i], g = d[i + 1], b = d[i + 2];
+    if (r > 250 || g > 250 || b > 250) continue;
+    hist[(r * 54 + g * 183 + b * 19) >> 8]++;
+  }
+  let tot = 0; for (let k = 0; k < 256; k++) tot += hist[k];
+  let th = 255, acc = 0;
+  for (let k = 255; k >= 0; k--) { acc += hist[k]; if (acc >= tot * 0.25) { th = k; break; } }
+  let R = 0, G = 0, B = 0, n = 0;
+  for (let y = 0; y < H; y += step) for (let x = 0; x < W; x += step) {
+    const i = (y * W + x) * 4, r = d[i], g = d[i + 1], b = d[i + 2];
+    const mx = r > g ? (r > b ? r : b) : (g > b ? g : b), mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    if (mx > 250 || mn < 4 || ((r * 54 + g * 183 + b * 19) >> 8) < th) continue;
+    if ((mx - mn) / mx > 0.5) continue;
+    R += s2l[r]; G += s2l[g]; B += s2l[b]; n++;
+  }
+  const bsw = n > 50 && R > 0 && B > 0 ? Math.log(R / B) : 0;
+  const GX = 16, GY = 10, Hh = Math.max(1, Math.floor(H * 0.6));
+  const cnt = new Uint32Array(GX * GY), clip = new Uint32Array(GX * GY);
+  for (let y = 0; y < Hh; y++) {
+    const cy = Math.min(GY - 1, Math.floor(y * GY / Hh)) * GX;
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4, c = cy + Math.min(GX - 1, Math.floor(x * GX / W));
+      cnt[c]++; if (d[i] > 248 && d[i + 1] > 248 && d[i + 2] > 240) clip[c]++;
+    }
+  }
+  let pl = 0;
+  for (let c = 0; c < GX * GY; c++) { const f = cnt[c] ? clip[c] / cnt[c] : 0; if (f > 0.0015 && f < 0.12) pl++; }
+  return { bsw, pl: pl / (GX * GY) };
+}
 // Soft highlight knee: values above `knee` compress smoothly toward 255
 // instead of hard-clamping, so texture differences among near-white pixels
 // (e.g. cloud detail) survive instead of all flattening to the same value.
@@ -17569,6 +17613,7 @@ function analyzeImage(data) {
   // Learned estimate of the light's colour cast (see estimateCast), used for
   // the actual white-balance correction -- both temperature and green/magenta.
   const [wbCastR, wbCastB] = estimateCast(d, w, h);
+  const { bsw: indoorWarm, pl: pointLights } = indoorLightStats(d, w, h);
 
   // Robust exposure key: median and upper percentiles of luma. The mean is
   // dragged around by large bright skies or dark backgrounds, so a correctly
@@ -17975,7 +18020,7 @@ function analyzeImage(data) {
   }
 
   return {
-    lumAvg, lumMedian, lumP95, castT, castFrac, castEff, wbCastR, wbCastB, maxP999, toneGrid, toneMid, toneDR,
+    lumAvg, lumMedian, lumP95, castT, castFrac, castEff, wbCastR, wbCastB, indoorWarm, pointLights, maxP999, toneGrid, toneMid, toneDR,
     rAvg, gAvg, bAvg, contrast, avgSat, blackPoint, whitePoint,
     pctShadow, pctMidtone, pctHighlight, pctBlown, pctBlocked,
     hiPct:pctBlown, shPct:pctBlocked,
@@ -19166,6 +19211,11 @@ function computeHDRAdj(baseAdj, presetId, stats) {
   // A genuinely grey scene (very low measured colour) gets the lowest cap.
   const satCap = presetId === "people" || presetId === "portrait" ? 38 : presetId === "food" ? 45 : sat < 15 ? 40 : 58;
   m.saturation = Math.min(Math.max(at("saturation"), satCap), cl(at("saturation") + v.saturation * satScale));
+  // Correction removed a strong warm cast (indoor lamp light): the part it
+  // deliberately left behind sits on walls, ceilings and skin as a faint
+  // tint, and a big vibrance boost re-saturates exactly that, undoing the
+  // fix. Keep the look's extra colour modest there.
+  if ((baseAdj.whiteBalance || 0) <= -12) m.saturation = Math.min(m.saturation, (baseAdj.saturation || 0) + 8);
   // Extra punch over the Analyze polish: presets carry no contrast of their
   // own, so the look adds a little (less on already contrasty scenes).
   m.contrast = cl(at("contrast") + v.contrast * 0.6 + ((s.contrast || 50) > 60 ? 0 : 6));
@@ -20400,6 +20450,8 @@ const VISION_FOOD = ["plate","guacamole","consomme","hot pot","trifle","ice crea
   "hamper","strainer","chiton","abalone"];
 const COCO_TABLEWARE = ["bowl","cup","wine glass","fork","knife","spoon","dining table","bottle"];
 const COCO_VEHICLES = ["car","truck","bus","motorcycle","bicycle","train"];
+// COCO objects that only appear indoors -- evidence of artificial lighting.
+const INDOOR_OBJECTS = ["chair","couch","bed","tv","laptop","microwave","oven","toaster","refrigerator","sink","book","clock","toilet","keyboard","mouse","remote"];
 const _visionCache = new Map();
 function _imageKey(id) {
   const d = id.data; let hsh = (id.width * 73856093) ^ (id.height * 19349663);
@@ -23001,6 +23053,28 @@ function buildFallback(stats) {
       tintR = Math.abs(t) > 0.01 ? Math.round(Math.max(-0.25, Math.min(0.25, t)) * 1000) / 1000 : 0;
     }
   }
+  // === INDOOR LIGHT: warm lamp / mall / restaurant lighting ===
+  // The learned estimate above leans on near-grey pixels, and under a strong
+  // warm lamp there are hardly any left (the walls and ceiling themselves
+  // turn yellow), so it backs off exactly where the cast is worst. This step
+  // reads the bright surfaces instead (see indoorLightStats), but only when
+  // the frame is visibly lit by artificial lights -- small light sources in
+  // the upper frame (or furniture/appliances found by the vision model), no
+  // sky, not a night street and not a food shot (warm food light is kept on
+  // purpose; without the vision model, a pixel-only "food" guess with people
+  // in frame is not trusted -- warm-lit people read as food colours). Removes about half of the warmth above a natural 0.3, so the
+  // room keeps a little of its ambience instead of turning clinical.
+  let indoorR = 0;
+  if (!s.isNight && !s.hasSky && !(s.scene === "food" && (s.vision || !s.hasFace)) && (s.indoorWarm || 0) > 0.3) {
+    let indoor = Math.max(0, Math.min(1, ((s.pointLights || 0) - 0.10) / 0.10));
+    const objs = (s.vision && s.vision.objects) || [];
+    if (objs.some(o => INDOOR_OBJECTS.indexOf(o) !== -1)) indoor = Math.max(indoor, 0.6);
+    if (indoor > 0) {
+      const lnRB = (s.indoorWarm - 0.3) * 0.45 * indoor;
+      indoorR = -Math.min(30, Math.round(lnRB / 0.00726));
+      if (indoorR < wbR) wbR = indoorR; else indoorR = 0;
+    }
+  }
 
   // === AMBIANCE / STRUCTURE: none unless the photo is hazy or soft ===
   const ambR = 0;
@@ -23045,7 +23119,7 @@ function buildFallback(stats) {
       structure:    {rec:strR, sev:"low",    reason:s.isBlurry?"Restore texture":strR?"Light clarity":"Not needed"},
       dehaze:       {rec:dhR,  sev:s.isHazy?"high":"low", reason:s.isHazy?"Haze/fog detected":"No haze detected"},
       whiteBalance: {rec:wbR,  sev:Math.abs(wbR)>12?"high":Math.abs(wbR)>5?"med":"low",
-                     reason:wbR<0?"Warm cast ("+wbR+")":wbR>0?"Cool cast (+"+wbR+")":"White balance neutral"},
+                     reason:indoorR<0?"Indoor warm light ("+wbR+")":wbR<0?"Warm cast ("+wbR+")":wbR>0?"Cool cast (+"+wbR+")":"White balance neutral"},
       colorTone:    {rec:ctR,  sev:"low",    reason:ctReason},
       perspective:  {rec:0,    sev:"low",    reason:"No correction"},
       rotation:     {rec:0,    sev:"low",    reason:"Aligned"},
@@ -23295,7 +23369,7 @@ const CROP_RATIOS = [
 // Bump this on every merge to main so the build date/time is visible in
 // the UI (header, next to the logo) -- update to today's date and the
 // merge time whenever a change lands on main.
-const APP_BUILD = "2026-11-30 10:31";
+const APP_BUILD = "2026-11-30 11:57";
 
 function App() {
   const canvasRef    = useRef(null);
