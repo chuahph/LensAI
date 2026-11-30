@@ -17325,7 +17325,7 @@ const ADJUSTMENTS = [
 // HDR presets - each tuned for its scene, WB kept neutral/cool bias
 const HDR_PRESETS = [
   { id: "smartHDR", label: "Smart HDR",  color: "#00d4ff", skyBoost: true,
-    values: { brightness:7,  contrast:0,   saturation:66, ambiance:2,  highlights:-46, shadows:4,  warmth:0, sharpening:16, structure:8,  dehaze:42, whiteBalance:0, colorTone:0,  vignette:10, fade:0 }},
+    values: { brightness:7,  contrast:0,   saturation:45, ambiance:12, highlights:-50, shadows:18, warmth:0, sharpening:14, structure:20, dehaze:0,  whiteBalance:0, colorTone:0,  vignette:6,  fade:0 }},
   { id: "nature",   label: "Nature",    color: "#22c55e", skyBoost: true,
     values: { brightness:18, contrast:0,  saturation:60, ambiance:14, highlights:-19, shadows:16, warmth:14, sharpening:16, structure:14, dehaze:6,  whiteBalance:6,  colorTone:18, vignette:10, fade:0 }},
   { id: "people",   label: "People",    color: "#818cf8", skyBoost: false,
@@ -17333,7 +17333,7 @@ const HDR_PRESETS = [
   { id: "food",     label: "Food",      color: "#f97316", skyBoost: false,
     values: { brightness:14, contrast:0 , saturation:61, ambiance:8, highlights:-14, shadows:4,  warmth:10, sharpening:18, structure:12, dehaze:0,  whiteBalance:-3, colorTone:16, vignette:8,  fade:0 }},
   { id: "urban",    label: "Urban",     color: "#60a5fa", skyBoost: true,
-    values: { brightness:17, contrast:0,  saturation:40, ambiance:4,  highlights:-29, shadows:10, warmth:-14,sharpening:20, structure:16, dehaze:14, whiteBalance:-10,colorTone:-22,vignette:14, fade:0 }},
+    values: { brightness:17, contrast:0,  saturation:40, ambiance:4,  highlights:-29, shadows:10, warmth:-10,sharpening:20, structure:18, dehaze:14, whiteBalance:-8, colorTone:-6, vignette:12, fade:0 }},
   { id: "night",    label: "Night",     color: "#a78bfa", skyBoost: false,
     values: { brightness:18, contrast:0 , saturation:48, ambiance:5, highlights:-20, shadows:16, warmth:-3, sharpening:10, structure:10, dehaze:8,  whiteBalance:0,  colorTone:-14,vignette:26, fade:0 }},
   { id: "sports",   label: "Sports",    color: "#fbbf24", skyBoost: false,
@@ -17987,7 +17987,7 @@ function analyzeImage(data) {
     wbCorrection: isCoolCast?Math.min(20,(-tempAxis)*0.5):isWarmCast?Math.max(-20,(-tempAxis)*0.5):0,
     isWarm:isWarmCast, isCool:isCoolCast,
     sat:avgSat, pctLowSat, pctHighSat,
-    hueVariety, satPixFrac, skinRatio, skinSpread, skinClusters,
+    hueVariety, satPixFrac, skinRatio, skinSpread, skinClusters, sceneScore,
     centerSat, warmShare, greenShare, blueShare, topSkyRatio,
     sharpness, sharp:sharpness,
     edgeDirectionality, isStructured,
@@ -18087,197 +18087,79 @@ function _tick() {
 // a tile is a partial ROW BAND of a larger photo and needs to know where that
 // band actually sits.
 async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, trueHeight) {
-  const s = Math.min(1.0, strength * 1.8);
+  // Sky & cloud polish. Every pixel gets a SOFT membership weight (how
+  // sky-blue / how cloud-like it is, from smooth ramps on hue, brightness and
+  // position) and every change is proportional to that weight -- never an
+  // on/off per-pixel test. The previous version switched a big blue push and
+  // a purple cloud-shadow tint on or off at hard thresholds (b > r*1.02,
+  // lum > 0.72...), so on a grey/hazy or JPEG-compressed sky neighbouring
+  // pixels landed on opposite sides of the line and the sky broke into
+  // blocky, posterized blue/pink patches. It also INVENTED blue in neutral
+  // overcast skies. Now the blue that is already there is deepened (chroma
+  // scaled, so a grey pixel stays grey), clouds keep their own colour and
+  // just gain definition, and the result is continuous in the input.
+  const s = Math.min(1, strength * 1.4);
   const rowOff = rowOffset || 0, trueH = trueHeight || h;
-  // toneBias: -1 (cool/steel, urban) to +1 (warm/golden, nature). 0 = neutral.
   const tb = toneBias || 0;
-  // extraAdj: user sliders that don't otherwise reach sky/cloud pixels --
-  // Shadows (lift blocked cloud-base detail), Contrast (deepen sky gradient),
-  // Structure+Sharpening (cloud micro-texture pop), Highlights (HDR recovery
-  // bias: when the user is pulling highlights down to recover detail, push
-  // the cloud shading harder so texture actually shows instead of staying flat).
   const ea = extraAdj || {};
-  const shadowsN    = (ea.shadows    || 0) / 100; // -1..1
-  const contrastN   = (ea.contrast   || 0) / 100; // -1..1
-  const textureN    = Math.max(0, ((ea.structure||0) + (ea.sharpening||0)) / 200); // 0..1
-  const hdrRecoverN = Math.max(0, -(ea.highlights || 0) / 100); // 0..1, only when recovering
-  // Snapshot for neighbour-sampling (cloud texture pop) so we never read
-  // already-mutated pixels from earlier in this same pass.
+  const textureN = Math.max(0, ((ea.structure || 0) + (ea.sharpening || 0)) / 200);
+  const hdrRecoverN = Math.max(0, -(ea.highlights || 0) / 100);
+  const contrastN = Math.max(0, (ea.contrast || 0) / 100);
   const orig = _snapshot(out);
   const chunkRows = _chunkRows(w);
-
+  const sm = (e0, e1, x) => { const t = (x - e0) / (e1 - e0); return t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t); };
+  const lumaAt = o => orig[o] * 0.299 + orig[o + 1] * 0.587 + orig[o + 2] * 0.114;
   for (let y = 0; y < h; y++) {
     if (y > 0 && y % chunkRows === 0) await _tick();
     const yFrac = (rowOff + y) / trueH;
-    if (yFrac > 0.82) continue;
-
+    // Sky lives in the upper part of the frame: full weight in the top half,
+    // fading out smoothly by ~85% of the height.
+    const yMask = 1 - sm(0.45, 0.85, yFrac);
+    if (yMask <= 0) continue;
     for (let x = 0; x < w; x++) {
-      const idx = (y*w+x)*4;
-      const r=out[idx], g=out[idx+1], b=out[idx+2];
-      const lum = (r*0.299+g*0.587+b*0.114)/255;
-
-      //  CLOUD pixels: bright AND near-neutral (white/grey). The b<r*1.045
-      //  ratio test is the key one: real clouds are colour-neutral (b ~= r),
-      //  whereas a pale or hazy blue sky stays blue-dominant (b > r) even
-      //  after upstream brightening pushes it near white. A ratio is used
-      //  instead of an absolute (b-r) difference because brightening a pale
-      //  sky toward white compresses the absolute gap (b-r shrinks to ~10)
-      //  while the ratio holds -- with an absolute test those washed skies
-      //  fell through to the cloud branch and the white-pop curve bleached
-      //  their blue out to near-white, the opposite of a sky boost.
-      const isCloud = lum>0.72
-        && Math.abs(r-g)<35
-        && Math.abs(g-b)<35
-        && b < r*1.045
-        && b>120;
-
-      if (isCloud) {
-        const yBlend = Math.max(0, 1 - yFrac/0.82);
-        const blend  = Math.min(1, s * yBlend);
-
-        const brightness = (r+g+b)/3;
-        // peakDist: 0=pure white (255), 1=dark grey cloud (155)
-        const peakDist = Math.max(0, Math.min(1, (255-brightness)/100));
-
-        // 0. Cloud texture detail -- computed and applied BEFORE the white-pop
-        //    contrast stretch below, not after. Adding detail post-stretch
-        //    gets one side of the texture clipped straight to 255 by the
-        //    stretch's own headroom (verified: applying after measurably
-        //    REDUCED local variance instead of increasing it). Pre-stretch,
-        //    the contrast curve naturally amplifies the detail along with
-        //    everything else, same as a real sharpen-then-tone-curve order.
-        let rD=r, gD=g, bD=b;
-        if (textureN > 0.02 && x>1 && x<w-2 && y>1 && y<h-2) {
-          const lumaAt = o => orig[o]*0.299+orig[o+1]*0.587+orig[o+2]*0.114;
-          const lumaC  = lumaAt(idx);
-          const lumaNb = (
-            lumaAt(idx-4)+lumaAt(idx+4)+lumaAt(idx-w*4)+lumaAt(idx+w*4)+
-            lumaAt(idx-8)+lumaAt(idx+8)+lumaAt(idx-w*8)+lumaAt(idx+w*8)
-          )/8;
-          const detail = (lumaC-lumaNb) * textureN * blend * 1.6;
-          rD=r+detail; gD=g+detail; bD=b+detail*0.9;
-        }
-
-        // 1+2. Strong white pop, deepened shadow side -- a single monotonic
-        //    gamma curve above the pivot instead of "linear stretch then
-        //    clamp/soft-clip": a linear stretch followed by any clipping
-        //    (hard or soft) double-transforms the data and crushes detail
-        //    among near-white pixels to almost nothing (verified: cloud
-        //    wisp texture std collapsed ~7 -> ~2 regardless of whether the
-        //    texture-pop term was even active). A single gamma curve from
-        //    pivot..255 is monotonic by construction so relative ordering
-        //    (and therefore texture) among bright pixels is preserved while
-        //    still giving a strong visual "pop" toward white.
-        const pivot    = 205;
-        const headroom = 255 - pivot;
-        const cStr     = blend * 0.95; // still used below pivot for shadow depth
-        const popGamma = Math.max(0.32, 0.62 - blend*0.28);
-        const whiteBoostT = blend * (1-peakDist) * 0.16; // nudges near-white pixels further up the curve
-        const popCurve = (v, boostT, belowStr) => {
-          if (v <= pivot) return pivot + (v - pivot) * (1 + belowStr);
-          const t = Math.min(1, (v - pivot) / headroom + boostT);
-          return pivot + headroom * Math.pow(t, popGamma);
-        };
-        // blue gets a gentler below-pivot stretch than r/g so cloud shadows
-        // don't lose their blue and skew warm.
-        let nr = clamp(popCurve(rD, whiteBoostT, cStr));
-        let ng = clamp(popCurve(gD, whiteBoostT, cStr));
-        let nb = clamp(popCurve(bD, whiteBoostT*0.9, cStr*0.75));
-
-        // 3. Tinted shadow in clouds -- cool blue (urban) or warm cream (nature).
-        //    The user's Shadows slider never otherwise reaches sky/cloud
-        //    pixels (they're skipped by the global shadows pass's own
-        //    masking), so it's wired in here as relief: raising Shadows
-        //    proportionally backs off this dimensional darkening instead of
-        //    just adding a brightening layer on top of an unchanged darken
-        //    (which would still net darker at high blend/strength).
-        const shadowRelief = Math.max(0, shadowsN); // 0..1
-        const darkenScale  = 1 - shadowRelief*0.65;
-        const blueShadow = blend * peakDist * (62 - tb*30) * darkenScale;
-        const redShadow  = blend * peakDist * (24 + tb*26) * darkenScale;
-        nb = clamp(nb + blueShadow);
-        nr = clamp(nr - redShadow + Math.max(0,tb)*peakDist*blend*16);
-        ng = clamp(ng - blend*peakDist*8*darkenScale); // slight green pull deepens shadow contrast
-
-        // 4. Cool blue-white sheen on highlights
-        const blueHighlight = blend * (1-peakDist) * 10;
-        nb = clamp(nb + blueHighlight);
-
-        // 5. Shadow recovery -- real net lift (not just reduced darkening)
-        //    so cloud-base detail genuinely opens up, scaled further when
-        //    the user is also recovering blown highlights elsewhere
-        //    (hdrRecoverN) -- the classic "open the shadows without losing
-        //    the white pop" HDR move. Lift is channel-neutral so it doesn't
-        //    fight the cool-blue shadow tint above with a warm cast.
-        if (shadowRelief > 0) {
-          const lift = blend * peakDist * shadowRelief * (30 + hdrRecoverN*22);
-          nr = clamp(nr + lift); ng = clamp(ng + lift); nb = clamp(nb + lift);
-        }
-
-        out[idx]   = Math.round(lerp(r, nr, blend));
-        out[idx+1] = Math.round(lerp(g, ng, blend));
-        out[idx+2] = Math.round(lerp(b, nb, blend));
-        continue;
+      const idx = (y * w + x) * 4;
+      const r = out[idx], g = out[idx + 1], b = out[idx + 2];
+      const Y = r * 0.2126 + g * 0.7152 + b * 0.0722;
+      const lum = Y / 255;
+      const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+      const chroma = mx - mn;
+      // --- Blue sky weight: blue clearly above red and not below green.
+      const blue = sm(4, 28, b - r) * sm(-12, 4, b - g) * sm(0.16, 0.32, lum) * (1 - sm(0.9, 0.985, lum));
+      const wSky = blue * yMask * s;
+      // --- Cloud weight: bright and low-chroma (white/grey), whatever tint.
+      const wCloud = sm(0.5, 0.72, lum) * (1 - sm(18, 42, chroma)) * (1 - blue) * yMask * s;
+      if (wSky < 0.01 && wCloud < 0.01) continue;
+      let nr = r, ng = g, nb = b;
+      if (wSky >= 0.01) {
+        // Deepen existing blue: scale chroma around luma (proportional, so
+        // a faint blue only gets a faint lift) and darken slightly for depth.
+        const k = 1 + wSky * (0.55 + contrastN * 0.25);
+        const dark = 1 - wSky * 0.10 * sm(0.35, 0.8, lum);
+        const Yd = Y * dark;
+        nr = Yd + (r - Y) * k * (1 + tb * 0.04);
+        ng = Yd + (g - Y) * k;
+        nb = Yd + (b - Y) * k * (1 - tb * 0.04);
       }
-
-      //  SKY pixels: blue-dominant mid-bright 
-      // lum ceiling raised 0.93 -> 0.97: a pale/hazy sky that upstream
-      // brightening pushes very bright (lum ~0.94) was overshooting the old
-      // ceiling and falling through BOTH branches (not cloud, not sky),
-      // leaving it washed out. The higher ceiling keeps catching it so its
-      // blue still gets boosted; genuinely near-white cloud pixels are still
-      // peeled off first by the isCloud (b<r*1.045) test above.
-      const isSky = b > r*1.02
-        && b >= g*0.90
-        && lum > 0.18
-        && lum < 0.97
-        && b > 55;
-
-      if (!isSky) continue;
-
-      // Positional blend
-      const yMask   = Math.max(0, 1 - yFrac/0.82);
-      // Luminance mask: active across wide range (lum 0.15 to 0.95)
-      const lumMask = Math.max(0, 1 - Math.abs(lum-0.65)*2.0);
-      const blend   = Math.min(1, yMask * Math.max(0, lumMask) * s);
-      if (blend < 0.04) continue;
-
-      // Blueness: how far above neutral is blue channel
-      const neutral  = (r+g+b)/3;
-      const blueness = Math.max(0, Math.min(1, (b-neutral)/80));
-
-      // Colour shifts -- toneBias shifts urban toward cool/cyan-blue,
-      // nature toward warmer azure with more green retention
-      const blueGain  = blend * (0.92 + blueness*0.62 - tb*0.12);
-      const redLoss   = blend * (0.48 + blueness*0.28 + Math.max(0,-tb)*0.10);
-      const greenLoss = blend * (0.16 + blueness*0.09 - Math.max(0,tb)*0.06);
-
-      let tB = clamp(b*(1+blueGain));
-      let tR = clamp(r*(1-redLoss));
-      let tG = clamp(g*(1-greenLoss));
-
-      // S-curve depth on blue
-      const bn  = tB/255;
-      const str = 1 + blend*(0.80+blueness*0.60);
-      const cB  = (bn<0.5
-        ? 0.5*Math.pow(2*bn, str)
-        : 1-0.5*Math.pow(2*(1-bn), str))*255;
-
-      // Internal sky saturation (Rec709 luma anchor). Contrast slider widens
-      // this directly (rather than feeding the blue S-curve above) since that
-      // curve's input channel is frequently already clipped to white/black
-      // for saturated skies, making any exponent change on it a no-op --
-      // widening the post-clamp RGB spread around skyLuma is not gated by
-      // that clip and reliably deepens the gradient.
-      const skyLuma = 0.2126*tR+0.7152*tG+0.0722*clamp(cB);
-      const skyS    = 1 + blend*(0.74+blueness*0.52) + Math.max(0,contrastN)*blend*0.40; // richer blue, still tamed to avoid mud at high blend
-      const fr = clamp(skyLuma+skyS*(tR-skyLuma));
-      const fg = clamp(skyLuma+skyS*(tG-skyLuma));
-      const fb = clamp(skyLuma+skyS*(clamp(cB)-skyLuma));
-
-      out[idx]   = Math.round(lerp(r, fr, blend));
-      out[idx+1] = Math.round(lerp(g, fg, blend));
-      out[idx+2] = Math.round(lerp(b, fb, blend));
+      if (wCloud >= 0.01) {
+        // Cloud definition: local detail (vs. a radius-2 neighbourhood) and a
+        // gentle contrast pivot so cloud bases gain shape. Channel-neutral --
+        // no tint is added to the cloud.
+        let detail = 0;
+        if (x > 1 && x < w - 2 && y > 1 && y < h - 2) {
+          const c0 = lumaAt(idx);
+          const nbm = (lumaAt(idx - 8) + lumaAt(idx + 8) + lumaAt(idx - w * 8) + lumaAt(idx + w * 8)) / 4;
+          detail = (c0 - nbm) * (0.6 + textureN * 1.4);
+        }
+        const pivot = 190;
+        const con = (Y - pivot) * (0.10 + hdrRecoverN * 0.10);
+        const head = Y > 235 ? Math.max(0, (250 - Y) / 15) : 1; // don't push near-white over the edge
+        const d = (detail + con) * wCloud * head;
+        nr += d; ng += d; nb += d;
+      }
+      out[idx] = nr < 0 ? 0 : nr > 255 ? 255 : Math.round(nr);
+      out[idx + 1] = ng < 0 ? 0 : ng > 255 ? 255 : Math.round(ng);
+      out[idx + 2] = nb < 0 ? 0 : nb > 255 ? 255 : Math.round(nb);
     }
   }
 }
@@ -18499,6 +18381,11 @@ async function processPixels(src, adj, imgStats, opts) {
   const tgEv = Math.log2(evGain);
   const tgMid = tg ? (imgStats.toneMid || -2.5) + tgEv : 0;
   const tgLift = 0.6 * hdrTone, tgCut = 0.45 * hdrTone;
+  // Strong HDR (Smart HDR, hdrTone above 0.6) also narrows the dead band, so
+  // regions only half a stop off the mid level are evened out too -- the
+  // deeper, phone-style HDR look. At Analyze strengths (<= 0.6) it is unchanged.
+  const tgDeep = Math.max(0, hdrTone - 0.6) * 1.5;
+  const tgLo = -1 + tgDeep, tgHi = 1.5 - tgDeep;
   let S2L = null, L2S = null;
   if (evGain !== 1 || tg) {
     S2L = new Float32Array(256);
@@ -18601,7 +18488,7 @@ async function processPixels(src, adj, imgStats, opts) {
           // to be black) fade out of the lift, so they stay black instead of
           // turning murky grey; it's dim regions WITH detail that open up.
           const blackFade = Math.max(0, Math.min(1, (base - tgEv + 7.2) / 1.6));
-          let stops = dev < -1 ? -(dev + 1) * tgLift * blackFade : dev > 1.5 ? -(dev - 1.5) * tgCut : 0;
+          let stops = dev < tgLo ? -(dev - tgLo) * tgLift * blackFade : dev > tgHi ? -(dev - tgHi) * tgCut : 0;
           stops = Math.max(-1.2, Math.min(1.6, stops));
           if (stops !== 0) { Y2 *= Math.pow(2, stops); if (stops > 0) lift = true; }
         }
@@ -19238,15 +19125,23 @@ function computeHDRAdj(baseAdj, presetId, stats) {
   if (med < 150) m.brightness = cl(at("brightness") + v.brightness * 0.6);
   // Vibrance: generous on muted photos, little on already-colourful ones.
   const sat = s.avgSat != null ? s.avgSat : 35;
-  const satScale = sat > 55 ? 0.3 : sat > 42 ? 0.55 : sat > 28 ? 0.72 : 0.85;
-  m.saturation = cl(at("saturation") + v.saturation * satScale);
+  const satScale = sat > 55 ? 0.25 : sat > 42 ? 0.45 : sat > 28 ? 0.6 : 0.7;
+  // Capped overall: Analyze's own vibrance plus the preset's used to stack to
+  // +100 on a grey/overcast photo, amplifying JPEG colour noise into blotches.
+  // A genuinely grey scene (very low measured colour) gets the lowest cap.
+  const satCap = presetId === "people" || presetId === "portrait" || presetId === "food" ? 45 : sat < 15 ? 50 : 62;
+  m.saturation = Math.min(Math.max(at("saturation"), satCap), cl(at("saturation") + v.saturation * satScale));
   // Extra punch over the Analyze polish: presets carry no contrast of their
   // own, so the look adds a little (less on already contrasty scenes).
   m.contrast = cl(at("contrast") + v.contrast * 0.6 + ((s.contrast || 50) > 65 ? 5 : 14));
   // Colour styling (preset tint/grade), well below full strength.
-  m.whiteBalance = cl(at("whiteBalance") + v.whiteBalance * 0.5);
-  m.warmth = cl(at("warmth") + v.warmth * 0.5);
-  m.colorTone = cl(at("colorTone") + v.colorTone * 0.55);
+  // Kept light so the photo's real colours win: a strong preset grade (Urban's
+  // cool/teal push) turned a gold car lemon-yellow and skin grey. Lighter
+  // still when people are in the frame.
+  const gradeK = s.hasFace ? 0.25 : 0.35;
+  m.whiteBalance = cl(at("whiteBalance") + v.whiteBalance * gradeK);
+  m.warmth = cl(at("warmth") + v.warmth * gradeK);
+  m.colorTone = cl(at("colorTone") + v.colorTone * gradeK);
   // Tone: recover highlights strongly only where they're actually at risk
   // (clipping, or a bright sky/top end); open shadows only where blocked.
   const hiRisk = (s.pctBlown || 0) > 1.5 || (s.lumP95 || 0) >= 245;
@@ -19272,9 +19167,14 @@ function computeHDRAdj(baseAdj, presetId, stats) {
   const need = Math.max(0, Math.min(1, (dr - 4.5) / 2.5));
   // Every look carries a base amount (Smart HDR the most) so the HDR effect
   // is visible, plus more the wider the scene's measured range.
-  const hdrBase = presetId === "smartHDR" ? 0.65 : presetId === "nature" || presetId === "urban" ? 0.45 : presetId === "night" ? 0.25 : 0.35;
-  const hdrW = presetId === "smartHDR" ? 0.55 : presetId === "night" ? 0.35 : presetId === "portrait" || presetId === "people" ? 0.35 : 0.5;
-  m.hdrTone = Math.round(Math.min(1, Math.max(baseAdj.hdrTone || 0, hdrBase + need * hdrW)) * 100) / 100;
+  const hdrBase = presetId === "smartHDR" ? 0.8 : presetId === "nature" || presetId === "urban" ? 0.45 : presetId === "night" ? 0.25 : 0.35;
+  const hdrW = presetId === "smartHDR" ? 0.4 : presetId === "night" ? 0.35 : presetId === "portrait" || presetId === "people" ? 0.35 : 0.5;
+  // Smart HDR scales fully with the measured range: a wide-range scene (sky +
+  // shade, backlight) gets deep tone mapping, while a flat hazy/overcast one
+  // gets little -- compressing a scene that has no range to spare only makes
+  // it flatter; it needs the contrast and local detail instead.
+  const smartAmt = 0.3 + 0.7 * Math.max(0, Math.min(1, (dr - 2.5) / 3));
+  m.hdrTone = Math.round(Math.min(1, Math.max(baseAdj.hdrTone || 0, presetId === "smartHDR" ? smartAmt : hdrBase + need * hdrW)) * 100) / 100;
   if (presetId === "smartHDR" && s.hasFace) {
     // Smart HDR is tuned for skies/landscapes; on a person its dehaze and
     // vibrance read as waxy, over-coloured skin, so both are capped.
@@ -20399,7 +20299,12 @@ async function loadVisionModels() {
       if (typeof tf === "undefined") await _loadScriptFrom(_cdn("@tensorflow/tfjs", "4.22.0", "tf.min.js"));
       if (typeof cocoSsd === "undefined") await _loadScriptFrom(_cdn("@tensorflow-models/coco-ssd", "2.2.3", "coco-ssd.min.js"));
       if (typeof mobilenet === "undefined") await _loadScriptFrom(_cdn("@tensorflow-models/mobilenet", "2.1.1", "mobilenet.min.js"));
-      const [coco, mn] = await Promise.all([cocoSsd.load(), mobilenet.load({ version: 2, alpha: 1.0 })]);
+      // MobileNet weights straight from Google's model storage -- the
+      // package default goes via tfhub.dev, which now redirects to Kaggle and
+      // is blocked/throttled on some networks; same model, one fewer hop.
+      const mnLoad = () => mobilenet.load({ version: 2, alpha: 1.0, modelUrl: "https://storage.googleapis.com/tfjs-models/savedmodel/mobilenet_v2_1.0_224/model.json" })
+        .catch(() => mobilenet.load({ version: 2, alpha: 1.0 }));
+      const [coco, mn] = await Promise.all([cocoSsd.load(), mnLoad()]);
       _visionModels = { coco: coco, mobilenet: mn };
       return _visionModels;
     })().catch(err => { _visionFailed = true; _visionLoadPromise = null; console.warn("[LensAI] vision models unavailable:", err); return null; });
@@ -20408,6 +20313,136 @@ async function loadVisionModels() {
 }
 // Lets the UI tell the user whether content AI is loading / failed.
 function visionState() { return _visionModels ? "ok" : (_visionFailed ? "failed" : "loading"); }
+
+// === Scene recognition with the on-device vision models =====================
+// Colour statistics alone can't tell what a photo is OF: a gold car under warm
+// mall lights reads as "food", skin-coloured wood/sand/bread as "a face", a
+// grey seascape as anything. COCO-SSD (people / objects, with boxes) and
+// MobileNet (1000 ImageNet classes: seashore, pier, church, plate...) can, so
+// when they're available their evidence decides the scene and the colour
+// heuristics are only a fallback (offline, or models still downloading).
+// Results are cached per image so the editor, batch and re-edit modal never
+// run the models twice on the same photo.
+const VISION_LAND = ["seashore","sandbar","lakeside","cliff","promontory","alp","volcano","valley","geyser","coral reef",
+  "breakwater","pier","dock","boathouse","beacon","suspension bridge","steel arch bridge","viaduct","dam","canoe","catamaran",
+  "liner","schooner","yawl","speedboat","fireboat","container ship","paddle","mountain tent","hay","rapeseed","daisy",
+  "valley","wreck","submarine","snorkel","lifeboat","gondola","worm fence","picket fence","megalith",
+  "cliff dwelling","stone wall","maze","greenhouse"];
+const VISION_BUILD = ["church","mosque","palace","castle","monastery","stupa","bell cote","dome","triumphal arch","obelisk",
+  "cinema","library","prison","planetarium","barn","tile roof","patio","streetcar","trolleybus","traffic light",
+  "street sign","parking meter","scoreboard","shoe shop","toyshop","grocery store","bakery","confectionery","bookshop",
+  "tobacco shop","barbershop","butcher shop","jewelry","home theater","fountain","water tower","solar dish","garage",
+  "triumphal arch","bannister","sliding door","turnstile","police van","cab","limousine","sports car","convertible",
+  "minivan","racer","grille","car wheel","beach wagon","jeep","pickup","moving van","passenger car","school bus","tram",
+  "slot","vending machine","shopping cart","shopping basket","escalator"];
+const VISION_FOOD = ["plate","guacamole","consomme","hot pot","trifle","ice cream","ice lolly","french loaf","bagel","pretzel",
+  "cheeseburger","hotdog","mashed potato","head cabbage","broccoli","cauliflower","zucchini","spaghetti squash","acorn squash",
+  "butternut squash","cucumber","artichoke","bell pepper","cardoon","mushroom","granny smith","strawberry","orange","lemon",
+  "fig","pineapple","banana","jackfruit","custard apple","pomegranate","carbonara","chocolate sauce","dough","meat loaf",
+  "pizza","potpie","burrito","red wine","espresso","cup","eggnog","frying pan","wok","soup bowl","mixing bowl","tray","menu",
+  "rotisserie","waffle iron","ladle","spatula","coffee mug","beer glass","wine bottle","cocktail shaker","teapot","crock pot",
+  "dutch oven","caldron","plate rack","dining table","restaurant","corn","ear","bakery","confectionery","butcher shop",
+  "dungeness crab","king crab","rock crab","american lobster","spiny lobster","crayfish","sea cucumber","sea slug","conch",
+  "hamper","strainer","chiton","abalone"];
+const COCO_TABLEWARE = ["bowl","cup","wine glass","fork","knife","spoon","dining table","bottle"];
+const COCO_VEHICLES = ["car","truck","bus","motorcycle","bicycle","train"];
+const _visionCache = new Map();
+function _imageKey(id) {
+  const d = id.data; let hsh = (id.width * 73856093) ^ (id.height * 19349663);
+  const step = Math.max(4, (((d.length >> 2) / 1499) | 0) * 4);
+  for (let i = 0; i < d.length; i += step) hsh = (Math.imul(hsh, 31) + d[i] + d[i + 1] * 3 + d[i + 2] * 7) | 0;
+  return hsh + ":" + id.width + "x" + id.height;
+}
+// Runs both models on `imageData` (time-boxed) and condenses their output into
+// scene evidence. Returns null when the models aren't usable.
+async function sceneVisionAgent(imageData, waitMs) {
+  if (!imageData) return null;
+  const key = _imageKey(imageData);
+  if (_visionCache.has(key)) return _visionCache.get(key);
+  let models = _visionModels;
+  if (!models) {
+    try { models = await Promise.race([loadVisionModels(), new Promise(r => setTimeout(() => r(null), waitMs == null ? 20000 : waitMs))]); }
+    catch (e) { models = null; }
+  }
+  if (!models) return null;
+  let dets = [], preds = [];
+  try {
+    dets = (await models.coco.detect(imageData, 20, 0.3)) || [];
+    preds = (await models.mobilenet.classify(imageData, 10)) || [];
+  } catch (e) { return null; }
+  const A = imageData.width * imageData.height;
+  const people = dets.filter(d => d.class === "person" && d.score >= 0.5)
+    .map(d => ({ area: d.bbox[2] * d.bbox[3] / A, score: d.score, cx: (d.bbox[0] + d.bbox[2] / 2) / imageData.width }));
+  const pBig = people.reduce((m, p) => Math.max(m, p.area), 0);
+  const pSum = people.reduce((m, p) => m + p.area, 0);
+  const nPeople = people.filter(p => p.area >= 0.012).length;
+  const anyPerson = dets.some(d => d.class === "person" && d.score >= 0.3);
+  let food = 0, table = 0, vehicle = 0, wild = 0;
+  dets.forEach(d => {
+    const a = d.bbox[2] * d.bbox[3] / A;
+    if (COCO_FOODS.indexOf(d.class) !== -1 && d.score >= 0.45 && a > 0.02) food += d.score * Math.min(1, a * 4);
+    if (COCO_TABLEWARE.indexOf(d.class) !== -1 && d.score >= 0.4) table += 0.25;
+    if (COCO_VEHICLES.indexOf(d.class) !== -1 && d.score >= 0.45) vehicle += Math.min(1, a * 3);
+    // Animals, birds and boats belong to outdoor / nature scenes.
+    if ((COCO_ANIMALS.indexOf(d.class) !== -1 || d.class === "boat") && d.score >= 0.45) wild += 0.4;
+  });
+  const grp = { land: 0, build: 0, food: 0 };
+  preds.forEach(p => {
+    const n = p.className.split(",")[0].trim().toLowerCase();
+    if (VISION_LAND.indexOf(n) !== -1) grp.land += p.probability;
+    if (VISION_BUILD.indexOf(n) !== -1) grp.build += p.probability;
+    if (VISION_FOOD.indexOf(n) !== -1) grp.food += p.probability;
+  });
+  const v = {
+    nPeople, pBig: +pBig.toFixed(3), pSum: +pSum.toFixed(3), anyPerson,
+    food: +(Math.min(1, food) + Math.min(0.5, table) + grp.food).toFixed(3),
+    land: +(grp.land + Math.min(0.8, wild)).toFixed(3), build: +grp.build.toFixed(3), vehicle: +Math.min(1, vehicle).toFixed(3),
+    top: preds.slice(0, 3).map(p => p.className.split(",")[0]),
+    objects: dets.filter(d => d.score >= 0.5).map(d => d.class),
+  };
+  if (_visionCache.size > 300) _visionCache.clear();
+  _visionCache.set(key, v);
+  return v;
+}
+// Folds vision evidence into a copy of the colour-statistics `stats`: decides
+// the scene from what is actually in the frame, and replaces the skin-colour
+// face guesses with real person detections.
+function applyVisionToStats(stats, v) {
+  if (!stats || !v) return stats;
+  const s = { ...stats, vision: v, sceneHeuristic: stats.scene };
+  // People: trust the detector. A person box of a few % of the frame is a
+  // real subject; none at all means skin-coloured pixels were something else.
+  if (v.pBig >= 0.03) { s.hasFace = true; s.hasBigFace = v.pBig >= 0.1 && v.nPeople <= 2; s.skinClusters = Math.max(1, v.nPeople); }
+  else if (!v.anyPerson) { s.hasFace = false; s.hasBigFace = false; s.skinClusters = 0; }
+  // A dark frame is a night scene unless a person fills a good part of it
+  // (a low-key portrait against a dark backdrop).
+  if (s.isNight && v.pBig < 0.1) { s.scene = "night"; return s; }
+  const sc = stats.sceneScore || {};
+  let scene;
+  if (v.nPeople >= 2 && v.pSum >= 0.06) scene = "people";
+  else if (v.pBig >= 0.1) scene = "portrait";
+  else if (v.pBig >= 0.025) scene = "people";
+  else if ((v.food >= 0.45 && v.food > v.land + 0.1) || (v.food >= 0.25 && !stats.hasSky && v.land < 0.15 && v.build < 0.2)) scene = "food";
+  else if (v.land >= 0.12 && v.land >= v.build) scene = "nature";
+  else if ((v.build >= 0.15 && (stats.isStructured || v.build >= 0.35)) || v.vehicle >= 0.3) scene = "urban";
+  else {
+    // Models unsure: colour statistics decide, but never a people scene
+    // (the detector saw nobody) -- pick among food / nature / urban.
+    scene = stats.scene;
+    if (scene === "portrait" || scene === "people") {
+      const opts = ["food", "nature", "urban"];
+      scene = opts.reduce((a, b) => ((sc[b] || 0) > (sc[a] || 0) ? b : a), "nature");
+    }
+    if (scene === "food" && v.food < 0.15 && stats.hasSky) scene = stats.isStructured ? "urban" : "nature";
+  }
+  s.scene = scene;
+  return s;
+}
+// Convenience for the pipelines: stats in, (possibly) vision-refined stats out.
+async function visionRefineStats(stats, imageData, waitMs) {
+  try { const v = await sceneVisionAgent(imageData, waitMs); return v ? applyVisionToStats(stats, v) : stats; }
+  catch (e) { return stats; }
+}
 // COCO classes that read as animals / as food, for caption phrasing.
 const COCO_ANIMALS = ["bird","cat","dog","horse","sheep","cow","elephant","bear","zebra","giraffe"];
 const COCO_FOODS = ["banana","apple","sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake"];
@@ -20833,17 +20868,7 @@ function correctionsOnlyScore(stats) {
 // the raw scores being normalized and compared.
 function autoGoalsAgent(stats) {
   if (!stats) return "smartHDR";
-  const { scores, best, bestScore } = scoreHDRPresets(stats);
-  const candidates = [
-    { id: "smartHDR", score: scores.smartHDR / PRESET_MAX_SCORE.smartHDR * 100 },
-    { id: best, score: bestScore / PRESET_MAX_SCORE[best] * 100 },
-    { id: null, score: correctionsOnlyScore(stats) },
-  ];
-  let winner = candidates[0];
-  for (let i = 1; i < candidates.length; i++) {
-    if (candidates[i].score > winner.score) winner = candidates[i];
-  }
-  return winner.id;
+  return chooseLook(stats);
 }
 
 function goalDetectionAgent(goalId, stats) {
@@ -21816,7 +21841,7 @@ async function analyzeFileForBatch(file, onStage) {
   note("decode");
   const image = await decodeAgent(file);
   note("analyze");
-  const { previewData, stats } = analysisAgent(image);
+  const { previewData, stats: stats0 } = analysisAgent(image);
   // analysisAgent already copied everything it needs out into
   // `previewData`/`stats` -- nothing downstream touches `image` again (the
   // full-resolution pixels are only re-decoded later, on demand, by
@@ -21828,6 +21853,9 @@ async function analyzeFileForBatch(file, onStage) {
   // before. Close it the moment it's no longer needed instead of waiting
   // on GC.
   if (typeof image.close === "function") image.close();
+  // What's in the photo (people / food / landscape / city) from the on-device
+  // vision models; falls back to the colour heuristics when they're offline.
+  const stats = await visionRefineStats(stats0, previewData);
   const group = sceneSorterAgent(stats);
   const origFolder = await locationGroupAgent(file);
   note("cull");
@@ -22787,20 +22815,29 @@ function scoreHDRPresets(stats) {
   return { scores, best, bestScore };
 }
 
+// Picks the look for a photo from WHAT it is (scene) and HOW it was lit
+// (dynamic range, haze, sky). Replaces the old points race between eleven
+// presets, where small colour quirks decided the winner. The order:
+//   night scenes -> Night; people -> Portrait (one main subject) or People;
+//   food -> Food; snow -> Snow; landscapes and cityscapes -> Smart HDR when the
+//   light actually needs it (wide range, hazy/washed-out sky, clipped
+//   highlights), otherwise Nature/Urban, or Golden Hr for warm low sun.
+function chooseLook(stats) {
+  const s = stats || {};
+  const dr = s.toneDR || 0;
+  if (s.scene === "night" || s.isNight) return "night";
+  if (s.scene === "portrait") return "portrait";
+  if (s.scene === "people") return "people";
+  if (s.scene === "food") return "food";
+  if (s.lumAvg > 175 && s.avgSat < 24 && s.pctHighlight > 55 && !s.isStructured) return "snow";
+  const needsHDR = dr >= 5 || s.isWashedSky || s.isHazy || (s.pctBlown || 0) > 3 || ((s.pctBlocked || 0) > 12 && (s.pctBlown || 0) > 1.5);
+  if (s.scene === "urban") return needsHDR && (dr >= 5.5 || s.hasSky) ? "smartHDR" : "urban";
+  if (s.isWarmCast && (s.tempAxis || 0) > 22 && !s.isOverexposed) return "golden";
+  return needsHDR ? "smartHDR" : "nature";
+}
 function autoSelectHDR(stats) {
   if (!stats) return "nature";
-  const { best, bestScore } = scoreHDRPresets(stats);
-  // Require minimum confidence -- otherwise fall back to safe default.
-  // Checked before the generic hasSky->nature fallback: a real, prominent
-  // face is a far more specific signal than "there's sky in the frame",
-  // and without this check a low-confidence portrait shot with any sky
-  // visible behind the subject defaulted to nature instead of portrait.
-  if (bestScore < 15) {
-    if (stats.hasBigFace) return "portrait";
-    if (stats.hasSky) return "nature";
-    return "people";
-  }
-  return best;
+  return chooseLook(stats);
 }
 
 
@@ -22869,6 +22906,7 @@ function buildFallback(stats) {
   if (s.isNight) cR=Math.round(cR*0.5);
   let sR = s.avgSat<20 ? 46 : s.avgSat<35 ? 40 : s.avgSat<50 ? 30 : s.avgSat<62 ? 16 : -Math.min(15, Math.round((s.avgSat-58)*0.5));
   if (s.isNight && sR>0) sR=Math.round(sR*0.5);
+  if (s.hasFace && sR>24) sR=24; // people in frame: skin and nearby warm colours go garish first
 
   // === HIGHLIGHTS: recover only real clipping ===
   let hiR=0;
@@ -22891,7 +22929,7 @@ function buildFallback(stats) {
 
   // === SHARPENING: light output sharpening; more only for soft photos ===
   const sharpR = s.isBlurry
-    ? Math.min(45, Math.round(60-s.sharpness*0.8))
+    ? Math.min(28, Math.round(40-s.sharpness*0.6)) // soft photo: moderate -- more only sharpens JPEG blocks and noise
     : (s.sharpness < 30 ? 16 : 12);
 
   // === WHITE BALANCE: remove the learned cast estimate (see estimateCast) ===
@@ -23473,6 +23511,14 @@ function App() {
 
     const bestHDR=autoSelectHDR(stats);
     setAutoHDR(bestHDR);
+    // Refine the scene with the on-device vision models in the background;
+    // the editor stays usable meanwhile and picks up the better scene/look
+    // as soon as it's known (only if this photo is still the one open).
+    visionRefineStats(stats, prevData).then(s2=>{
+      if (s2===stats || statsRef.current!==stats) return;
+      statsRef.current=s2; setImgStats(s2);
+      setAutoHDR(autoSelectHDR(s2));
+    });
 
     setImg(prevData); setAdj(blankAdj()); setFixes({}); setAnalysis(null);
     setCrop({ x: 0, y: 0, w: 1, h: 1 }); setOrient(ORIENT_NONE);
@@ -24681,12 +24727,13 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
         const r=results[idx];
         const file=files[r.fileIndex];
         try{
-          const {previewData,stats}=await withScratchLock(async()=>{
+          const {previewData,stats:stats0}=await withScratchLock(async()=>{
             const image=await decodeAgent(file);
             const out=analysisAgent(image);
             if(typeof image.close==="function") image.close();
             return out;
           });
+          const stats=await visionRefineStats(stats0, previewData);
           const analyzed={
             previewData, stats,
             group:r.group, origFolder:r.origFolder,
@@ -24734,8 +24781,8 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   const STAGE_LABELS={decode:"Reading photo",analyze:"Analyzing scene",cull:"Checking quality",goal:"Selecting goal",correct:"Computing corrections",enhance:"Applying HDR",render:"Rendering output",qa:"Reviewing result"};
 
   const GOALS=[
-    {id:"fullAuto",label:"Auto Select",desc:"Scores Smart HDR, Auto-Detect per Photo's best-matching preset, and a plain Corrections-only baseline against each other, then applies whichever of the three scores highest for this specific photo."},
-    {id:"auto",label:"Auto-Detect per Photo",desc:"Scores every HDR preset against this specific photo's scene, lighting, and color signals, then applies whichever preset scores highest."},
+    {id:"fullAuto",label:"Auto Select",desc:"Recognises what each photo shows (people, food, landscape, city, night) with on-device vision, then applies the matching look -- Smart HDR for landscapes and cityscapes whose light needs it (bright sky with darker ground, haze, backlight)."},
+    {id:"auto",label:"Auto-Detect per Photo",desc:"Same recognition as Auto Select: detects each photo's subject and lighting and applies the best-matching preset."},
     {id:"none",label:"Corrections only",desc:"Applies the baseline Correction Agent (exposure, white balance, dehaze, etc.) without layering on any HDR preset."},
     ...HDR_PRESETS.map(h=>({id:h.id,label:h.label,desc:{
       smartHDR:"General-purpose dynamic-range rescue: boosts shadows/highlights balance and dehazes the sky -- the safe default for scenes without a more specific match.",
@@ -24929,7 +24976,8 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
     const cache = editDecodeRef.current;
     if (cache.fileIndex === fileIndex && cache.previewData && cache.fullData) return cache;
     const image = await decodeAgent(file);
-    const { previewData, stats } = analysisAgent(image);
+    const { previewData, stats: stats0 } = analysisAgent(image);
+    const stats = await visionRefineStats(stats0, previewData);
     // Mirrors drawFullResFromBitmap's sizing, but doesn't close `image`
     // until after this draw -- drawFullResFromBitmap closes it
     // immediately, which would leave nothing for analysisAgent above to
