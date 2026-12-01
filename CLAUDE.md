@@ -21,3 +21,8 @@ Before every merge of a feature branch into `main`, update the build label so it
 - Re-check the actual current date/time in that timezone as the LAST step immediately before running the merge command — not earlier in the session, since any gap (other commits, pushes, branch switches) between checking the time and the merge actually landing makes the label stale. Set `APP_BUILD` to that freshly-checked value, commit, then merge right away.
 
 This label is shown in the app header next to the logo so the running build is visible at a glance.
+
+Also bump `APP_VERSION` (`index.html`, just above `APP_BUILD`) on every merge,
+semantic-version style: PATCH for a fix (2.0.0 → 2.0.1), MINOR for a new
+feature or visible change (2.0.1 → 2.1.0), MAJOR for a big redesign. It is
+shown as a "vX.Y.Z" badge next to the app name in the header.

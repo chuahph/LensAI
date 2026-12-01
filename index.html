@@ -23352,7 +23352,7 @@ if (!document.getElementById("lensai-css")) {
     ".lx-menu-item:hover,.lx-menu-item:focus-visible{background:var(--hover)!important;outline:none}",
     "button:focus-visible{outline:2px solid var(--accent-text);outline-offset:2px}",
     ".lx-hdr .lx-hb{width:36px!important;min-width:36px!important}",
-    ".lx-hdr .lx-exp{padding:0 12px!important}",
+    ".lx-hdr .lx-exp{padding:0 11px!important}",
     "@media (max-width:379px){.lx-hide-xs{display:none!important}.lx-hdr .lx-exp{padding:0!important;width:40px}}",
   ].join("");
   document.head.appendChild(el);
@@ -23572,6 +23572,10 @@ const CROP_RATIOS = [
 // Bump this on every merge to main so the build date/time is visible in
 // the UI (header, next to the logo) -- update to today's date and the
 // merge time whenever a change lands on main.
+// App version, shown next to the name in the header. Semantic: bump the
+// PATCH for a fix, the MINOR for a new feature/visible change, the MAJOR for
+// a big redesign -- on every merge to main (see CLAUDE.md).
+const APP_VERSION = "2.0.0";
 const APP_BUILD = "2026-12-01 18:17";
 
 function App() {
@@ -24613,8 +24617,10 @@ return (React.createElement("div",{style:{display:"flex",flexDirection:"column",
         React.createElement("div",{style:{display:"flex",alignItems:"center",gap:8,minWidth:0,flex:"1 1 auto"}},
           React.createElement("div",{style:{width:32,height:32,borderRadius:10,background:"linear-gradient(135deg,#6366f1,#a855f7)",display:"flex",alignItems:"center",justifyContent:"center",color:"#fff",fontWeight:800,fontSize:16,fontFamily:"'Space Grotesk',system-ui",flexShrink:0,boxShadow:"0 4px 12px rgba(99,102,241,0.35)"}},"L"),
           React.createElement("div",{style:{display:"flex",flexDirection:"column",lineHeight:1.15,minWidth:0,overflow:"hidden"}},
-            React.createElement("span",{style:{fontFamily:"'Space Grotesk',system-ui",fontWeight:800,fontSize:18,letterSpacing:"-0.4px",color:"var(--text)",whiteSpace:"nowrap"}},"LensAI"),
-            React.createElement("span",{title:"Build date",style:{fontSize:11,fontWeight:600,color:"var(--muted2)",letterSpacing:"0.02em",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}},APP_BUILD))),
+            React.createElement("span",{style:{display:"flex",alignItems:"center",gap:4,whiteSpace:"nowrap"}},
+              React.createElement("span",{style:{fontFamily:"'Space Grotesk',system-ui",fontWeight:800,fontSize:17,letterSpacing:"-0.4px",color:"var(--text)"}},"LensAI"),
+              React.createElement("span",{title:"App version",style:{fontSize:10.5,fontWeight:700,color:"var(--accent-text)",background:"var(--accent-soft)",borderRadius:5,padding:"1px 4px"}},"v"+APP_VERSION)),
+            React.createElement("span",{title:"Last updated (24-hour time)",style:{fontSize:11,fontWeight:600,color:"var(--muted2)",letterSpacing:"0.02em",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}},APP_BUILD))),
         React.createElement("div",{style:{display:"flex",alignItems:"center",gap:5,flexShrink:0,position:"relative"}},
           React.createElement(Btn,{className:"lx-hb",onClick:undo,disabled:!history.length,icon:"undo",label:"Undo"}),
           React.createElement(Btn,{className:"lx-hb",onClick:reset,disabled:!img,icon:"reset",label:"Reset all edits"}),
