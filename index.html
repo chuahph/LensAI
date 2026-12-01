@@ -18035,6 +18035,33 @@ function analyzeImage(data) {
     const sorted=Array.from(g).sort((a,b)=>a-b);
     toneDR=sorted[Math.floor(sorted.length*0.95)]-sorted[Math.floor(sorted.length*0.05)];
     toneGrid={ gw, gh, v:Array.from(g, v=>Math.round(v*1000)/1000) };
+    // Bilateral grid (space x brightness): the same local-exposure map, but
+    // each cell also keeps its pixels apart by brightness (half-stop bins), so
+    // a pixel's local level is read only from neighbours of similar
+    // brightness. Sky beside a dark building then takes the sky's own level
+    // instead of a sky+building average -- that average is what made the sky
+    // next to a tower read as "dark", get lifted, and glow as a light halo.
+    {
+      const bw=32, bh=Math.max(2, Math.min(64, Math.round(32*h/Math.max(1,w)))), nb=22, lo=-10, bs=0.5;
+      const S=new Float64Array(bw*bh*nb), N=new Float64Array(bw*bh*nb);
+      for (let y=0;y<h;y+=2) { const cy=Math.min(bh-1, (y*bh/h)|0);
+        for (let x=0;x<w;x+=2) { const i=(y*w+x)*4; const Y=0.2126*s2l[d[i]]+0.7152*s2l[d[i+1]]+0.0722*s2l[d[i+2]];
+          const lv=Math.log2(Math.max(0.0005, Y)); const bi=Math.max(0, Math.min(nb-1, ((lv-lo)/bs)|0));
+          const c=((cy*bw+Math.min(bw-1, (x*bw/w)|0))*nb)+bi; S[c]+=lv; N[c]++; } }
+      // separable blur: [1,2,1] in x and y, [1,4,6,4,1] twice in brightness
+      // (~0.7 stop: texture and waves keep their pop, sky vs building stay apart)
+      const blur=(A, stride, len, count, k) => { const r=(k.length-1)/2, out=new Float64Array(A.length);
+        for (let i=0;i<A.length;i++) { const p=((i/stride)|0)%len; let s=0;
+          for (let j=-r;j<=r;j++) { const q=p+j; if (q<0||q>=len) continue; s+=A[i+j*stride]*k[j+r]; } out[i]=s; } return out; };
+      let s1=S, n1=N;
+      for (const [stride,len,k] of [[1,nb,[1,4,6,4,1]],[1,nb,[1,4,6,4,1]],[nb,bw,[1,2,1]],[nb*bw,bh,[1,2,1]]]) { s1=blur(s1,stride,len,0,k); n1=blur(n1,stride,len,0,k); }
+      let nMax=0; for (let i=0;i<n1.length;i++) if (n1[i]>nMax) nMax=n1[i];
+      // Compact (16-bit) storage: batch results keep their stats per photo.
+      // v = mean log2 level x1000, n = relative weight x65535.
+      const bv=new Int16Array(n1.length), bn=new Uint16Array(n1.length);
+      for (let i=0;i<n1.length;i++) { bv[i]=n1[i]>1e-9?Math.round(s1[i]/n1[i]*1000):0; bn[i]=Math.round(n1[i]/Math.max(1e-9,nMax)*65535); }
+      toneGrid.bg={ bw, bh, nb, lo, bs, v:bv, n:bn };
+    }
     // Backlight: how many stops the subject zone (centre / lower-middle,
     // where people and main subjects sit) is darker than the top of the
     // frame (sky, windows, lights). Smart HDR lifts the subject harder when
@@ -18558,7 +18585,26 @@ async function processPixels(src, adj, imgStats, opts) {
           // range weight: cells within ~1 stop of this pixel dominate
           const rw = (c) => { const dd = c - lp; return 1 / (1 + dd * dd); };
           const w00 = (1-ax)*(1-ay)*rw(c00), w10 = ax*(1-ay)*rw(c10), w01 = (1-ax)*ay*rw(c01), w11 = ax*ay*rw(c11);
-          const base = (c00*w00 + c10*w10 + c01*w01 + c11*w11) / Math.max(1e-6, w00 + w10 + w01 + w11) + tgEv;
+          let base = (c00*w00 + c10*w10 + c01*w01 + c11*w11) / Math.max(1e-6, w00 + w10 + w01 + w11) + tgEv;
+          const bg = tg.bg;
+          if (bg) {
+            // Slice the bilateral grid at this pixel's position AND brightness
+            // (see analyzeImage): its local level comes only from neighbours
+            // of similar brightness, so there's no halo at sky/building edges.
+            const bw = bg.bw, bh = bg.bh, nb = bg.nb;
+            const gx = Math.max(0, Math.min(bw - 1.001, (x + 0.5) / w * bw - 0.5));
+            const gy = Math.max(0, Math.min(bh - 1.001, (y + rowOffset + 0.5) / trueHeight * bh - 0.5));
+            const gb = Math.max(0, Math.min(nb - 1.001, (lp - bg.lo) / bg.bs - 0.5));
+            const X0 = gx | 0, Y0 = gy | 0, B0 = gb | 0, bx = gx - X0, by = gy - Y0, bz = gb - B0;
+            let sv = 0, sw = 0;
+            for (let k = 0; k < 8; k++) {
+              const dx = k & 1, dy = (k >> 1) & 1, dz = k >> 2;
+              const ci = ((Y0 + dy) * bw + X0 + dx) * nb + B0 + dz;
+              const wt = (dx ? bx : 1 - bx) * (dy ? by : 1 - by) * (dz ? bz : 1 - bz) * bg.n[ci];
+              sv += bg.v[ci] * wt; sw += wt;
+            }
+            if (sw > 6) base = sv / sw / 1000 + tgEv;
+          }
           // Dead band around the mid level: ordinary tones are left exactly
           // as they are; only regions over a stop darker, or 1.5 stops
           // brighter, than the photo's typical level are pulled in.
@@ -18927,7 +18973,14 @@ async function processPixels(src, adj, imgStats, opts) {
           const blur2=(orig[idx-o2+c]+orig[idx+o2+c]+orig[idx-w*o2+c]+orig[idx+w*o2+c]+
                        orig[idx-w*o2-o2+c]+orig[idx-w*o2+o2+c]+orig[idx+w*o2-o2+c]+orig[idx+w*o2+o2+c]+orig[idx+c]*2)/10;
           const blur1=(orig[idx-o1+c]+orig[idx+o1+c]+orig[idx-w*o1+c]+orig[idx+w*o1+c]+orig[idx+c]*4)/8;
-          let edge=(orig[idx+c]-blur2)*sf*0.55+(orig[idx+c]-blur1)*sf*0.45;
+          const d2=orig[idx+c]-blur2, d1=orig[idx+c]-blur1;
+          let edge=d2*sf*0.55+d1*sf*0.45;
+          // Texture is a small deviation from the local average; a big one
+          // means this pixel sits on a large bright/dark boundary (a building
+          // against the sky). Boosting that just draws a light outline along
+          // the edge, so the clarity fades out as the step grows.
+          const step=Math.max(Math.abs(d2), Math.abs(d1));
+          edge/=1+(step/24)*(step/24);
           // Damp the bright-side overshoot harder than the dark side and cap
           // the absolute edge: the positive overshoot on the light side of an
           // edge is what blooms into a whitish halo/glow. The darkening side
@@ -19356,20 +19409,22 @@ function computeHDRAdj(baseAdj, presetId, stats) {
     const P = hdrProfile(s);
     const face = !!s.hasFace;
     m.hdrTone = Math.round(Math.max(m.hdrTone, Math.min(1, P.flat ? 0.35 : 0.6 + 0.4 * Math.max(P.wide, P.backlit, P.clip))) * 100) / 100;
-    m.hdrPop = face ? 0.5 : s.isBlurry ? 0.55 : P.dim ? 0.6 : P.flat ? 0.85 : 0.9;
+    m.hdrPop = face ? 0.45 : s.isBlurry ? 0.5 : P.dim ? 0.55 : P.flat ? 0.85 : 0.85;
     m.shadows = Math.max(m.shadows, P.flat ? 8 : Math.round(22 + 18 * Math.max(P.wide, P.backlit) + (P.backlit > 0.5 ? 8 : 0)));
     // Highlights are pulled hard only where they are actually clipped or the
     // range is wide; pulling an unclipped sky down just greys the clouds.
     m.highlights = Math.min(m.highlights, P.flat ? -12 : -Math.round(16 + 36 * P.clip + 10 * P.wide));
-    m.structure = Math.max(m.structure, s.isBlurry ? 30 : P.dim ? 30 : face ? 32 : 42);
+    m.structure = Math.max(m.structure, s.isBlurry ? 24 : P.dim ? 24 : face ? 24 : 30);
     // Colour: HDR results read as rich; muted scenes get the most.
     if (!face && !((baseAdj.indoorLight || 0) <= -12)) {
-      const satAdd = sat < 25 ? 32 : sat < 40 ? 24 : sat < 55 ? 14 : 4;
-      m.saturation = Math.max(m.saturation, Math.min(60, (baseAdj.saturation || 0) + satAdd));
+      // Kept moderate: +60 read as fake, neon signage and over-blue skies.
+      m.saturation = Math.min(m.saturation, Math.max(baseAdj.saturation || 0, 42));
+      const satAdd = sat < 25 ? 22 : sat < 40 ? 16 : sat < 55 ? 9 : 3;
+      m.saturation = Math.max(m.saturation, Math.min(42, (baseAdj.saturation || 0) + satAdd));
     }
     // Global contrast stays near the correction's (it would push the opened
     // shadows straight back down); a flat scene gets a firmer curve.
-    m.contrast = cl((baseAdj.contrast || 0) + (P.flat ? 16 : 10));
+    m.contrast = cl((baseAdj.contrast || 0) + (P.flat ? 18 : 14));
     // No vignette: darkened corners read as a greyed sky in an HDR shot.
     m.vignette = at("vignette") > 0 ? Math.min(at("vignette"), 3) : 0;
   }
