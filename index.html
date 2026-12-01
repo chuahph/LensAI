@@ -19194,6 +19194,33 @@ async function processPixels(src, adj, imgStats, opts) {
 // Straightens the image by rotationDeg, scaling up just enough that the
 // rotated frame still fully covers the canvas (no empty corners).
 let _scratchA = null, _scratchB = null;
+// Largest canvas (in pixels) the browser can actually draw into. iOS Safari
+// before 18 caps a canvas at 16,777,216 px (4096x4096) -- a 24MP or 48MP
+// photo's full-res canvas silently breaks there (drawing does nothing,
+// reading it back fails); iOS 18+ allows 67,108,864 px (8192x8192). Other
+// browsers allow far more. Full-res renders are scaled down to fit.
+function _maxCanvasPixels() {
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+  const ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && typeof navigator !== "undefined" && (navigator.maxTouchPoints || 0) > 1);
+  if (!ios) return Infinity;
+  const m = ua.match(/OS (\d+)[_.]\d+/) || ua.match(/Version\/(\d+)/);
+  const v = m ? +m[1] : 18;
+  return v >= 18 ? 67108864 : 16777216;
+}
+function _fitCanvasArea(w, h) {
+  const max = _maxCanvasPixels() * 0.98;
+  if (w * h <= max) return { w, h };
+  const k = Math.sqrt(max / (w * h));
+  return { w: Math.max(1, Math.floor(w * k)), h: Math.max(1, Math.floor(h * k)) };
+}
+// Releases a temporary canvas's pixel memory right away. iOS Safari frees a
+// dropped canvas only when garbage collection eventually runs, so a batch
+// that makes a few canvases per photo piles up hundreds of MB of dead
+// canvases -- pushing the tab toward the ~1.5GB limit where iOS kills it.
+// Never touches the shared scratch canvases (those are reused).
+function _freeCanvas(c) {
+  if (c && c !== _scratchA && c !== _scratchB && c.width) { c.width = 0; c.height = 0; }
+}
 function _getScratch(which, w, h) {
   let c = which === "A" ? _scratchA : _scratchB;
   if (!c) {
@@ -20853,7 +20880,7 @@ async function photoContentForFile(file) {
     const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
     cv.getContext("2d").drawImage(img, 0, 0, w, h);
     if (typeof img.close === "function") img.close();
-    return await photoContentAgent(cv);
+    try { return await photoContentAgent(cv); } finally { _freeCanvas(cv); }
   } catch (e) { return null; }
 }
 // Recognizes content across SEVERAL photos and merges it into one summary, so
@@ -21226,7 +21253,9 @@ async function renderAgent(data, adj, stats, crop) {
   const thumbCv = document.createElement("canvas");
   thumbCv.width = TW; thumbCv.height = th;
   thumbCv.getContext("2d").drawImage(outCv, 0, 0, TW, th);
-  return { thumb: thumbCv.toDataURL("image/jpeg", 0.7), processed };
+  const thumb = thumbCv.toDataURL("image/jpeg", 0.7);
+  _freeCanvas(thumbCv); _freeCanvas(outCv);
+  return { thumb, processed };
 }
 
 // The on-demand full-resolution counterpart to renderAgent -- re-decodes
@@ -21255,6 +21284,7 @@ function drawFullResFromBitmap(image) {
   let w = image.width, h = image.height;
   if (w > FULL_MAX) { h = Math.round(h * FULL_MAX / w); w = FULL_MAX; }
   if (h > FULL_MAX) { w = Math.round(w * FULL_MAX / h); h = FULL_MAX; }
+  ({ w, h } = _fitCanvasArea(w, h));
   const cv = _getScratch("A", w, h);
   const ctx = cv.getContext("2d");
   ctx.drawImage(image, 0, 0, w, h);
@@ -21303,7 +21333,9 @@ async function renderFullFromData(data, adj, stats, crop) {
 async function fullRenderAgent(file, adj, stats, crop) {
   if (_isMobileDevice() && !(adj.dehaze > 0)) {
     const cv = await renderCanvasLeanFromBitmap(await decodeAgent(file), adj, stats, crop);
-    return new Promise(resolve => cv.toBlob(resolve, "image/jpeg", 0.92));
+    const blob = await new Promise(resolve => cv.toBlob(resolve, "image/jpeg", 0.92));
+    _freeCanvas(cv);
+    return blob;
   }
   const data = await decodeFullRes(file);
   return renderFullFromData(data, adj, stats, crop);
@@ -22692,6 +22724,7 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop) {
   let w = image.width, h = image.height;
   if (w > FULL_MAX) { h = Math.round(h * FULL_MAX / w); w = FULL_MAX; }
   if (h > FULL_MAX) { w = Math.round(w * FULL_MAX / h); h = FULL_MAX; }
+  ({ w, h } = _fitCanvasArea(w, h));
   const cv = _getScratch("A", w, h);
   const ctx = cv.getContext("2d");
   ctx.drawImage(image, 0, 0, w, h);
@@ -22771,6 +22804,7 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
     const zipLock = _makeLock();    // serializes zip mutation + progress
     const renderJob = async (fileIndex, preDecoded) => {
       const variants = byFile.get(fileIndex);
+      _trace({ step: "render (parallel x" + concurrency + ")", item: done + 1, items: fileIndexes.length, mb: +((files[fileIndex] && files[fileIndex].size || 0) / 1048576).toFixed(1) });
       const bitmap = preDecoded || await decodeAgent(files[fileIndex]);
       // Draw to full-res ImageData under the canvas lock (shared scratch A).
       const fullData = await canvasLock(() => drawFullResFromBitmap(bitmap));
@@ -22844,8 +22878,10 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
   let nextBitmap = probeBitmap || (fileIndexes.length ? decodeAgent(files[fileIndexes[0]]) : null);
   for (let i = 0; i < fileIndexes.length; i++) {
     const fileIndex = fileIndexes[i];
+    _trace({ step: "decode", item: i + 1, items: fileIndexes.length, mb: +((files[fileIndex] && files[fileIndex].size || 0) / 1048576).toFixed(1) });
     const image = nextBitmap ? await nextBitmap : await decodeAgent(files[fileIndexes[i]]);
     nextBitmap = null;
+    _trace({ step: "render", px: image.width + "x" + image.height });
     const huge = image.width * image.height > PREFETCH_MAX_PX;
     if (!huge && i + 1 < fileIndexes.length) nextBitmap = decodeAgent(files[fileIndexes[i + 1]]);
     const variants = byFile.get(fileIndex);
@@ -22853,8 +22889,10 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
     // render (see renderCanvasLeanFromBitmap) -- a third of the memory.
     if (_isMobileDevice() && variants.length === 1 && !(variants[0].adj.dehaze > 0)) {
       const r = variants[0];
-      const enc = await encodeCanvas(await renderCanvasLeanFromBitmap(image, r.adj, r.stats, r.crop), zipPrefs);
-      _releaseScratch();
+      const outCv = await renderCanvasLeanFromBitmap(image, r.adj, r.stats, r.crop);
+      _trace({ step: "encode", out: outCv.width + "x" + outCv.height });
+      const enc = await encodeCanvas(outCv, zipPrefs);
+      _freeCanvas(outCv); _releaseScratch();
       await new Promise(res => setTimeout(res, 0));
       addZipEntry(r, asFiles ? enc.blob : new Uint8Array(await enc.blob.arrayBuffer()), enc.ext);
       continue;
@@ -22886,7 +22924,10 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
       const src = vi < variants.length - 1
         ? new ImageData(new Uint8ClampedArray(fullData.data), fullData.width, fullData.height)
         : fullData;
-      const enc = await encodeCanvas(await renderFullCanvas(src, r.adj, r.stats, r.crop), zipPrefs);
+      const outCv = await renderFullCanvas(src, r.adj, r.stats, r.crop);
+      _trace({ step: "encode", out: outCv.width + "x" + outCv.height });
+      const enc = await encodeCanvas(outCv, zipPrefs);
+      _freeCanvas(outCv);
       await new Promise(res => setTimeout(res, 0));
       // encodeCanvas already wrote the EXIF date into JPEGs.
       addZipEntry(r, new Uint8Array(await enc.blob.arrayBuffer()), enc.ext);
@@ -22970,12 +23011,14 @@ function applyGeometryToCanvas(srcCv, geo) {
   if (rotation) {
     const r = document.createElement("canvas"); r.width = w; r.height = h;
     applyRotation(r.getContext("2d"), cv, w, h, rotation);
+    if (cv !== srcCv) _freeCanvas(cv);
     cv = r;
   }
   if (crop && (crop.x > 0 || crop.y > 0 || crop.w < 1 || crop.h < 1)) {
     const cw = Math.max(1, Math.round(crop.w * w)), ch = Math.max(1, Math.round(crop.h * h));
     const c = document.createElement("canvas"); c.width = cw; c.height = ch;
     c.getContext("2d").drawImage(cv, Math.round(crop.x * w), Math.round(crop.y * h), cw, ch, 0, 0, cw, ch);
+    if (cv !== srcCv) _freeCanvas(cv);
     cv = c;
   }
   return cv;
@@ -23659,10 +23702,12 @@ function scaleCanvasToMax(cv, maxDim) {
     w = Math.round(w / 2); h = Math.round(h / 2);
     const step = document.createElement("canvas"); step.width = w; step.height = h;
     const c = step.getContext("2d"); c.imageSmoothingQuality = "high"; c.drawImage(src, 0, 0, w, h);
+    if (src !== cv) _freeCanvas(src);
     src = step;
   }
   const out = document.createElement("canvas"); out.width = tw; out.height = th;
   const c = out.getContext("2d"); c.imageSmoothingQuality = "high"; c.drawImage(src, 0, 0, tw, th);
+  if (src !== cv) _freeCanvas(src);
   return out;
 }
 
@@ -23685,6 +23730,7 @@ async function encodeCanvas(cv, prefs) {
     fmt = EXPORT_FORMATS.jpeg;
     blob = await toBlob(fmt.mime);
   }
+  if (out !== cv) _freeCanvas(out);
   if (!blob) throw new Error("Could not encode exported image");
   if (fmt.mime === "image/jpeg") blob = await addExifDateToBlob(blob);
   return { blob, ext: fmt.ext, mime: fmt.mime, fellBack };
@@ -23771,10 +23817,42 @@ const CROP_RATIOS = [
 // App version, shown next to the name in the header. Semantic: bump the
 // PATCH for a fix, the MINOR for a new feature/visible change, the MAJOR for
 // a big redesign -- on every merge to main (see CLAUDE.md).
+// --- Crash recorder ------------------------------------------------------
+// iOS kills a web app that runs out of memory without any error the page
+// can catch -- it just restarts. To find out WHERE that happens on a real
+// phone, long jobs (batch enhance, download) note each step here as they
+// go; a finished job clears it. If the app is killed mid-job the note
+// survives, and the next launch shows it (see App's crash banner).
+const TRACE_KEY = "lensai_trace";
+let _traceJob = null;
+function _trace(fields) {
+  try {
+    _traceJob = Object.assign(_traceJob || {}, fields, { t: Date.now() });
+    localStorage.setItem(TRACE_KEY, JSON.stringify(_traceJob));
+  } catch (e) {}
+}
+function _traceStart(job, fields) {
+  _traceJob = null;
+  _trace(Object.assign({ job, started: Date.now(), v: typeof APP_VERSION !== "undefined" ? APP_VERSION : "",
+    ua: ((navigator.userAgent || "").match(/(iPhone|iPad|Android)[^;)]*/) || [""])[0],
+    os: ((navigator.userAgent || "").match(/OS (\d+[_.]\d+)/) || ["", ""])[1].replace("_", "."),
+    hidden: false }, fields || {}));
+}
+function _traceEnd() { _traceJob = null; try { localStorage.removeItem(TRACE_KEY); } catch (e) {} }
+function _readCrashTrace() {
+  try { const r = localStorage.getItem(TRACE_KEY); localStorage.removeItem(TRACE_KEY); return r ? JSON.parse(r) : null; } catch (e) { return null; }
+}
+if (typeof document !== "undefined") document.addEventListener("visibilitychange", () => {
+  if (_traceJob && document.hidden) _trace({ hidden: true });
+});
+
 const APP_VERSION = "2.2.1";
 const APP_BUILD = "2026-12-02 00:57";
 
 function App() {
+  // Crash recorder (see _trace): what the app was doing when iOS killed it.
+  const [crashInfo,setCrashInfo]=useState(()=>_readCrashTrace());
+  const [crashCopied,setCrashCopied]=useState(false);
   const canvasRef    = useRef(null);
   const compareWrapRef = useRef(null);
   const frameRef     = useRef(null);
@@ -24809,7 +24887,24 @@ function App() {
     );
   }
 
-return (React.createElement("div",{style:{display:"flex",flexDirection:"column",height:"100%",overflow:"hidden",background:BG,color:"var(--text)",fontFamily:"'Inter',system-ui,sans-serif",fontSize:14,userSelect:"none"}},React.createElement("div",{className:"lx-hdr",style:{display:"flex",alignItems:"center",gap:8,padding:"8px 12px",background:BG,borderBottom:"1px solid "+BORD,boxShadow:"var(--shadow)",position:"relative",zIndex:20,flexShrink:0,minWidth:0}},
+return (React.createElement("div",{style:{display:"flex",flexDirection:"column",height:"100%",overflow:"hidden",background:BG,color:"var(--text)",fontFamily:"'Inter',system-ui,sans-serif",fontSize:14,userSelect:"none"}},
+  crashInfo&&(function(){
+    const c=crashInfo;
+    const what=c.job==="download"
+      ? (/Save tap|share sheet/.test(c.step||"") ? "saving part "+(c.part||1)+" of the download ("+(c.step||"")+")" : "preparing the download -- photo "+(c.item||"?")+" of "+(c.items||c.of||"?")+(c.step?", step: "+c.step:""))
+      : c.job==="enhance" ? "enhancing photo "+(c.photo||"?")+" of "+(c.of||"?")+(c.step?", step: "+c.step:"")
+      : (c.job||"working");
+    const size=[c.px&&("photo "+c.px+" px"), c.out&&("output "+c.out), c.mb&&(c.mb+" MB file")].filter(Boolean).join(" · ");
+    const mins=c.started&&c.t?Math.max(0,Math.round((c.t-c.started)/1000)):null;
+    return React.createElement("div",{role:"alert",className:"lx-fade",style:{position:"fixed",top:"calc(env(safe-area-inset-top, 0px) + 64px)",left:12,right:12,zIndex:1000,maxWidth:520,margin:"0 auto",padding:"14px 16px",borderRadius:16,background:"var(--surf, #fff)",border:"1px solid #f59e0b",boxShadow:"0 12px 32px rgba(0,0,0,0.25)",color:"var(--text)",display:"flex",flexDirection:"column",gap:8}},
+      React.createElement("div",{style:{fontSize:15,fontWeight:800}},"LensAI closed unexpectedly last time"),
+      React.createElement("div",{style:{fontSize:13,lineHeight:1.45,color:"var(--text2)"}},"It stopped while "+what+"."+(size?" ("+size+")":"")+(mins!=null?" "+mins+"s into the job.":"")),
+      c.hidden&&React.createElement("div",{style:{fontSize:12,lineHeight:1.4,color:"var(--muted2)"}},"The app had been switched away from (screen locked or another app opened) -- iOS often closes background apps to free memory. Keep LensAI open on screen until it finishes."),
+      React.createElement("div",{style:{fontSize:12,color:"var(--muted2)"}},"Version "+(c.v||"?")+(c.os?" · iOS "+c.os:"")+(c.ua?" · "+c.ua:"")),
+      React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginTop:2}},
+        React.createElement("button",{onClick:async()=>{ await copyTextToClipboard("LensAI crash report: "+JSON.stringify(c)); setCrashCopied(true); },style:{height:40,borderRadius:12,border:"1px solid var(--accent)",background:"var(--accent-soft)",color:"var(--accent-text)",fontWeight:700,fontSize:13,fontFamily:"inherit",cursor:"pointer"}},crashCopied?"Copied ✓":"Copy details"),
+        React.createElement("button",{onClick:()=>setCrashInfo(null),style:{height:40,borderRadius:12,border:"1px solid "+BORD,background:"var(--tint)",color:"var(--text2)",fontWeight:700,fontSize:13,fontFamily:"inherit",cursor:"pointer"}},"Dismiss")));
+  })(),React.createElement("div",{className:"lx-hdr",style:{display:"flex",alignItems:"center",gap:8,padding:"8px 12px",background:BG,borderBottom:"1px solid "+BORD,boxShadow:"var(--shadow)",position:"relative",zIndex:20,flexShrink:0,minWidth:0}},
         React.createElement("div",{style:{display:"flex",alignItems:"center",gap:8,minWidth:0,flex:"1 1 auto"}},
           React.createElement("div",{style:{width:32,height:32,borderRadius:10,background:"linear-gradient(135deg,#6366f1,#a855f7)",display:"flex",alignItems:"center",justifyContent:"center",color:"#fff",fontWeight:800,fontSize:16,fontFamily:"'Space Grotesk',system-ui",flexShrink:0,boxShadow:"0 4px 12px rgba(99,102,241,0.35)"}},"L"),
           React.createElement("div",{style:{display:"flex",flexDirection:"column",lineHeight:1.15,minWidth:0,overflow:"hidden"}},
@@ -25507,8 +25602,10 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   const processIndices=async(fileList,indices)=>{
     setProgressTotal(indices.length*goals.length);
     let done=0;
+    _traceStart("enhance", { of: indices.length, goals: goals.join(",") });
     for(let k=0;k<indices.length;k++){
       const i=indices[k];
+      _trace({ photo: k+1, step: "analyze", mb: +((fileList[i].size||0)/1048576).toFixed(1), type: fileList[i].type||"" });
       // decodeAgent/analysisAgent/locationGroupAgent (a reverse-geocode
       // network call) are goal-independent -- run them once per photo
       // here instead of once per goal below, so selecting multiple goals
@@ -25520,6 +25617,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
         let item;
         try {
           if (analyzeErr) throw analyzeErr;
+          _trace({ step: "enhance "+goals[j] });
           item = {...await withScratchLock(()=>batchProcessFile(fileList[i], goals[j], setStage, {skipFlagged}, analyzed)), fileIndex:i};
         }
         catch(err){
@@ -25534,6 +25632,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
         await new Promise(r=>setTimeout(r,0));
       }
     }
+    _traceEnd();
   };
 
   const run=async()=>{
@@ -25547,6 +25646,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
       setStage(null);
       setBusy(false);
       releaseWakeLock();
+      _traceEnd();
     }
   };
 
@@ -25564,6 +25664,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
       setStage(null);
       setBusy(false);
       releaseWakeLock();
+      _traceEnd();
     }
   };
 
@@ -25662,6 +25763,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
     let w = image.width, h = image.height;
     if (w > FULL_MAX) { h = Math.round(h * FULL_MAX / w); w = FULL_MAX; }
     if (h > FULL_MAX) { w = Math.round(w * FULL_MAX / h); h = FULL_MAX; }
+    ({ w, h } = _fitCanvasArea(w, h));
     const cv = _getScratch("A", w, h);
     cv.getContext("2d").drawImage(image, 0, 0, w, h);
     const fullData = cv.getContext("2d").getImageData(0, 0, w, h);
@@ -25862,6 +25964,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
       });
       if(cur.length) parts.push(cur);
       const stamp=Date.now(); let offset=0;
+      _traceStart("download", { of: usable.length, parts: parts.length });
       // iPhone/iPad: a zip handed to an <a download> from the home-screen app
       // opens a viewer that reloads the app when closed (looks like a crash,
       // and nothing is saved), and a second part started without a fresh tap
@@ -25877,6 +25980,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
         if(viaShare){
           let out=await withScratchLock(()=>exportOrganizeAgent(part, files, (done)=>setZipProgress({done:base+done,total:usable.length,part:k+1,parts:parts.length}), true));
           offset+=part.length;
+          _trace({ step: "waiting for Save tap", part: k+1, files: out.length, mbOut: +(out.reduce((a,f)=>a+f.size,0)/1048576).toFixed(0) });
           const go=await new Promise(res=>{ saveResolveRef.current=res; setSaveReady({files:out,part:k+1,parts:parts.length}); });
           out=null; setSaveReady(null); saveResolveRef.current=null;
           if(go==="stop") break;
@@ -25902,10 +26006,11 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
       // or the app's global handler covers the whole UI with a reload
       // overlay over what should just be a failed export.
       setExportError("Zip export failed -- "+(err&&err.message||"try again")+". Try a smaller batch or fewer goals.");
-    } finally { setZipping(false); releaseWakeLock(); }
+    } finally { setZipping(false); releaseWakeLock(); _traceEnd(); }
   };
   const saveReadyNow=async()=>{
     const sr=saveReady; if(!sr) return;
+    _trace({ step: "share sheet open", part: sr.part });
     try {
       await navigator.share({files:sr.files});
       if(saveResolveRef.current) saveResolveRef.current("next");
