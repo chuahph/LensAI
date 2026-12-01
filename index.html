@@ -18565,7 +18565,21 @@ async function processPixels(src, adj, imgStats, opts) {
     let r=out[i], g=out[i+1], b=out[i+2];
 
     // 1. Auto levels (see levelsLut above)
-    if (levelsLut) { r=levelsLut[r]; g=levelsLut[g]; b=levelsLut[b]; }
+    if (levelsLut) {
+      const mxc = r > g ? (r > b ? r : b) : (g > b ? g : b), mnc = r < g ? (r < b ? r : b) : (g < b ? g : b);
+      const lr0 = levelsLut[r], lg0 = levelsLut[g], lb0 = levelsLut[b];
+      // A near-grey bright area (overcast sky, cloud, white wall) is
+      // brightened by the levels stretch WITHOUT stretching its channels
+      // apart: stretching each channel multiplies a sky's faint blue/yellow
+      // cast (measured: chroma 15 -> 28 on a grey sky), the dull tinted sky
+      // look. Colourful pixels keep the full per-channel stretch.
+      if (mxc > 110 && (mxc - mnc) < 0.15 * mxc) {
+        const t0 = Math.max(0, ((mxc - mnc) / mxc - 0.05) / 0.10), t = 1 - t0 * t0 * (3 - 2 * t0);
+        const l = ((r + g + b) / 3) | 0, dl = levelsLut[l] - l;
+        const cl8 = (v) => v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
+        r = cl8(lr0 + (r + dl - lr0) * t); g = cl8(lg0 + (g + dl - lg0) * t); b = cl8(lb0 + (b + dl - lb0) * t);
+      } else { r = lr0; g = lg0; b = lb0; }
+    }
 
     // 2. Brightness = exposure gain in linear light (see evGain above),
     // then HDR local tone mapping (see hdrTone above).
@@ -18627,6 +18641,18 @@ async function processPixels(src, adj, imgStats, opts) {
             }
           }
           stops = Math.max(-1.2, Math.min(1.6, stops));
+          // Bright, near-neutral regions (overcast/white sky, cloud, white
+          // walls) have no colour or texture to win back by darkening -- the
+          // range compression only turns them a dull grey. Hold their pull-
+          // down to about a fifth of a stop.
+          if (stops < -0.2 && Y2 > 0.3) {
+            const mxc = Math.max(lr, lg, lb), mnc = Math.min(lr, lg, lb);
+            const cn = (mxc - mnc) / Math.max(1e-4, mxc);
+            if (cn < 0.3) { // linear-light chroma (~0.12 in sRGB terms)
+              const t = Math.max(0, Math.min(1, (0.3 - cn) / 0.15)) * Math.max(0, Math.min(1, (Y2 - 0.3) / 0.15));
+              stops = stops + (-0.2 - stops) * t;
+            }
+          }
           if (popK > 0) {
             // detail (stops above/below the local base), soft-limited to ~1.2
             // stops, faded out in near-black so shadow noise isn't amplified
@@ -18765,6 +18791,15 @@ async function processPixels(src, adj, imgStats, opts) {
             if (nr>0.36&&nr<0.47&&ng>0.27&&ng<0.37&&nb>0.18&&nb<0.33&&cr>cg&&cg>=cb&&(cr-cg)>8&&(cr-cg)<45) {
               vibF *= 0.45;
             }
+          }
+          // Near-neutral bright areas (overcast sky, white walls, cloud)
+          // stay neutral: vibrance favours low-chroma pixels, which on a grey
+          // sky just amplifies its faint blue cast into a dirty blue-grey.
+          // Ramps back to the full boost by ~15% chroma, so muted colours
+          // (hazy blue sky, foliage, stone) still get their lift.
+          if (chromaN < 0.15 && luma > 110) {
+            const t = Math.max(0, (chromaN - 0.03) / 0.12), nk = t * t * (3 - 2 * t);
+            vibF *= 0.15 + 0.85 * Math.max(nk, Math.min(1, (150 - luma) / 40));
           }
           const sf   = Math.min(1.90, 1 + (adj.saturation/100) * 1.30 * vibF * Math.max(0.78, contScale));
           r=clamp(luma + sf*(cr-luma));
@@ -19414,6 +19449,10 @@ function computeHDRAdj(baseAdj, presetId, stats) {
     // Highlights are pulled hard only where they are actually clipped or the
     // range is wide; pulling an unclipped sky down just greys the clouds.
     m.highlights = Math.min(m.highlights, P.flat ? -12 : -Math.round(16 + 36 * P.clip + 10 * P.wide));
+    // A pale/white (overcast) sky has no cloud detail left to recover:
+    // pulling it down hard only turns it a flat, dull grey. Keep the pull
+    // light there -- just enough to give the brightest areas some shape.
+    if (s.isWashedSky) m.highlights = Math.max(m.highlights, -20);
     m.structure = Math.max(m.structure, s.isBlurry ? 24 : P.dim ? 24 : face ? 24 : 30);
     // Colour: HDR results read as rich; muted scenes get the most.
     if (!face && !((baseAdj.indoorLight || 0) <= -12)) {
