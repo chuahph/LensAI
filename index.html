@@ -24763,10 +24763,14 @@ function Spin(){
 // itself to ~1 request/second per distinct GPS coordinate (Nominatim's
 // usage policy), and "Download all" full-renders every result at full
 // resolution sequentially before zipping. Both scale linearly with photo
-// count, so this is raised generously from the old full-res-driven 30,
-// but still capped well short of making either of those a multi-minute
-// wait for a single run.
-const BATCH_PHOTO_LIMIT = 100;
+// count.
+// Locked to 30, sized for the worst case: 48MP photos on an iPhone, where
+// Safari reloads the tab at roughly 1.2-1.5GB for the whole page. Measured
+// (page process): app + vision model at rest ~0.28GB, +3.4MB per batch photo
+// (results, previews, tiles), and ~0.7GB transient while one 48MP photo is
+// rendered at full resolution for the zip, plus the zip parts in flight. At
+// 30 photos that peaks around 1.1-1.2GB; 50 x 48MP is what crashed on device.
+const BATCH_PHOTO_LIMIT = 30;
 
 // Goal-based batch agent UI: pick a goal + a pile of photos, tap Run, and
 // every photo gets analyzed/corrected (and optionally HDR-enhanced) on its
@@ -25275,8 +25279,10 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
     // Folder picks (webkitdirectory) hand back every file under the tree,
     // including non-images and OS cruft like .DS_Store -- filter down to
     // images only so a folder of mixed assets doesn't choke the pipeline.
-    const list=Array.from(e.target.files||[]).filter(f=>f.type.startsWith("image/"));
+    const all=Array.from(e.target.files||[]).filter(f=>f.type.startsWith("image/"));
+    const list=all.slice(0,BATCH_PHOTO_LIMIT);
     setFiles(list); setResults([]);
+    setExportError(all.length>list.length?("Only the first "+BATCH_PHOTO_LIMIT+" of "+all.length+" photos were added -- batches are limited to "+BATCH_PHOTO_LIMIT+" photos so the app doesn't run out of memory. Run the rest as another batch."):null);
     // A fresh batch invalidates any previous share selection -- the old
     // indices point at results that no longer exist.
     exitSelect();
@@ -25372,7 +25378,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
     if(actuallyAdded<=0) return; // already at the cap
     setFiles(combined);
     if(actuallyAdded<added.length){
-      setExportError("Only "+actuallyAdded+" of "+added.length+" new photo"+(added.length>1?"s":"")+" added -- batches are capped at "+BATCH_PHOTO_LIMIT+" total.");
+      setExportError("Only "+actuallyAdded+" of "+added.length+" new photo"+(added.length>1?"s":"")+" added -- batches are limited to "+BATCH_PHOTO_LIMIT+" photos so the app doesn't run out of memory.");
     }
     if(results.length>0){
       const newIndices=Array.from({length:actuallyAdded},(_,k)=>startIdx+k);
@@ -25637,10 +25643,17 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
       // then stays the same however many photos are picked. Variants of the
       // same source photo stay in one part so it's decoded only once.
       const usable=(subset||results).filter(r=>!r.error&&!r.culled&&r.adj);
-      const PART_MAX=_isMobileDevice()?15:40;
+      // Also capped by source bytes: a 48MP photo's export is ~4x a 12MP
+      // one, so a part of 48MP photos holds ~4 instead of 15.
+      const mobile=_isMobileDevice();
+      const PART_MAX=mobile?15:40, PART_BYTES=(mobile?40:200)*1024*1024;
       const byFile=new Map(); usable.forEach(r=>{ if(!byFile.has(r.fileIndex)) byFile.set(r.fileIndex,[]); byFile.get(r.fileIndex).push(r); });
-      const parts=[]; let cur=[];
-      byFile.forEach(group=>{ if(cur.length&&cur.length+group.length>PART_MAX){ parts.push(cur); cur=[]; } cur=cur.concat(group); });
+      const parts=[]; let cur=[], curBytes=0;
+      byFile.forEach((group,fi)=>{
+        const f=files[fi], b=(f&&f.size||0)*group.length;
+        if(cur.length&&(cur.length+group.length>PART_MAX||curBytes+b>PART_BYTES)){ parts.push(cur); cur=[]; curBytes=0; }
+        cur=cur.concat(group); curBytes+=b;
+      });
       if(cur.length) parts.push(cur);
       const stamp=Date.now(); let offset=0;
       for(let k=0;k<parts.length;k++){
@@ -25728,7 +25741,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
           files.length>0&&React.createElement("button",{onClick:()=>addFileInputRef.current&&addFileInputRef.current.click(),disabled:busy||files.length>=BATCH_PHOTO_LIMIT,title:files.length>=BATCH_PHOTO_LIMIT?"Already at the "+BATCH_PHOTO_LIMIT+"-photo cap for a single batch":"Add more photos without losing what's already selected"+(results.length>0?" -- new ones are analyzed and merged in right away":""),style:{flex:"1 1 auto",display:"flex",alignItems:"center",justifyContent:"center",gap:7,height:44,padding:"0 14px",borderRadius:12,border:"1px solid rgba(99,102,241,0.4)",background:"var(--accent-soft)",color:"var(--accent-text)",fontSize:13,fontWeight:700,cursor:(busy||files.length>=BATCH_PHOTO_LIMIT)?"not-allowed":"pointer",fontFamily:"inherit",whiteSpace:"nowrap",opacity:(busy||files.length>=BATCH_PHOTO_LIMIT)?0.5:1}},React.createElement(Icon,{name:"plus",size:17}),"Add")
         ),
         overLimit&&React.createElement("div",{style:{fontSize:12,color:"#fca5a5",background:"rgba(248,113,113,0.1)",border:"1px solid rgba(248,113,113,0.3)",borderRadius:10,padding:"8px 11px",lineHeight:1.5}},
-          files.length+" photos selected -- batches are capped at "+BATCH_PHOTO_LIMIT+" at a time to keep a single run from taking too long (location lookups and full-resolution downloads are processed one photo at a time). Remove some photos, or run this batch in smaller groups."
+          files.length+" photos selected -- batches are limited to "+BATCH_PHOTO_LIMIT+" photos so the app doesn't run out of memory. Run the rest as another batch."
         ),
         React.createElement("div",null,
           React.createElement("div",{style:{display:"flex",alignItems:"center",gap:6,marginBottom:6}},
