@@ -23846,8 +23846,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.2.2";
-const APP_BUILD = "2026-12-02 06:24";
+const APP_VERSION = "2.3.0";
+const APP_BUILD = "2026-12-02 07:06";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -25172,7 +25172,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   // iPhone save flow: a finished part waits here until the user taps Save
   // (the share sheet needs a fresh tap -- see downloadAll).
   const [saveReady,setSaveReady]=useState(null);
-  const saveResolveRef=useRef(null);
+  const saveQueueRef=useRef(null);
   const [exportError,setExportError]=useState(null);
   const [showLegend,setShowLegend]=useState(false);
   const [editIdx,setEditIdx]=useState(null);
@@ -25975,17 +25975,42 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
       const ios=/iPhone|iPad|iPod/.test(ua)||(/Macintosh/.test(ua)&&(navigator.maxTouchPoints||0)>1);
       let viaShare=false;
       try { viaShare=ios&&!!navigator.canShare&&navigator.canShare({files:[new File([new Uint8Array(1)],"t.jpg",{type:"image/jpeg"})]}); } catch(e) {}
+      if(viaShare){
+        // Running save queue: photos are prepared one after another into
+        // `pending` and the Save card's count grows as they're ready. Each
+        // Save tap shares up to SAVE_BATCH of them; if the user doesn't tap,
+        // preparing simply carries on. It only pauses while the share sheet
+        // is open (so saving and rendering don't compete for memory) or when
+        // the unsaved photos pass PENDING_CAP -- they sit in memory until
+        // saved, and the iPhone kills the app at ~1.5GB.
+        const PENDING_CAP=250*1024*1024;
+        const q={pending:[],bytes:0,saved:0,prepared:0,total:usable.length,doneAll:false,stop:false,sharing:false,paused:false,wake:null};
+        saveQueueRef.current=q;
+        const show=()=>setSaveReady({ready:q.pending.length,saved:q.saved,prepared:q.prepared,total:q.total,doneAll:q.doneAll,sharing:q.sharing,paused:q.paused});
+        const nap=()=>new Promise(res=>{ q.wake=res; });
+        show();
+        for(const [,group] of byFile){
+          while(!q.stop&&(q.sharing||q.bytes>PENDING_CAP)){
+            q.paused=q.bytes>PENDING_CAP; show();
+            _trace({ step: q.sharing?"share sheet open":"paused (unsaved "+Math.round(q.bytes/1048576)+"MB)" });
+            await nap();
+          }
+          q.paused=false;
+          if(q.stop) break;
+          const base=q.prepared;
+          const out=await withScratchLock(()=>exportOrganizeAgent(group, files, (d)=>setZipProgress({done:base+d,total:q.total,part:1,parts:1}), true));
+          if(q.stop) break;
+          q.pending.push(...out); out.forEach(f=>{ q.bytes+=f.size; });
+          q.prepared+=group.length; show();
+        }
+        q.doneAll=true; show();
+        _trace({ step: "waiting for Save tap", ready: q.pending.length });
+        while(!q.stop&&q.pending.length) await nap();
+        saveQueueRef.current=null; setSaveReady(null);
+        return;
+      }
       for(let k=0;k<parts.length;k++){
         const part=parts[k], base=offset;
-        if(viaShare){
-          let out=await withScratchLock(()=>exportOrganizeAgent(part, files, (done)=>setZipProgress({done:base+done,total:usable.length,part:k+1,parts:parts.length}), true));
-          offset+=part.length;
-          _trace({ step: "waiting for Save tap", part: k+1, files: out.length, mbOut: +(out.reduce((a,f)=>a+f.size,0)/1048576).toFixed(0) });
-          const go=await new Promise(res=>{ saveResolveRef.current=res; setSaveReady({files:out,part:k+1,parts:parts.length}); });
-          out=null; setSaveReady(null); saveResolveRef.current=null;
-          if(go==="stop") break;
-          continue;
-        }
         let blob=await withScratchLock(()=>exportOrganizeAgent(part, files, (done)=>setZipProgress({done:base+done,total:usable.length,part:k+1,parts:parts.length})));
         offset+=part.length;
         const url=URL.createObjectURL(blob); blob=null;
@@ -26008,19 +26033,32 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
       setExportError("Zip export failed -- "+(err&&err.message||"try again")+". Try a smaller batch or fewer goals.");
     } finally { setZipping(false); releaseWakeLock(); _traceEnd(); }
   };
+  const SAVE_BATCH=15;
+  const queueShow=(q)=>setSaveReady({ready:q.pending.length,saved:q.saved,prepared:q.prepared,total:q.total,doneAll:q.doneAll,sharing:q.sharing,paused:q.paused});
+  const queueWake=(q)=>{ const w=q.wake; q.wake=null; if(w) w(); };
+  // Shares the oldest ready photos (up to SAVE_BATCH). Must call
+  // navigator.share synchronously inside the tap, so nothing is awaited first.
   const saveReadyNow=async()=>{
-    const sr=saveReady; if(!sr) return;
-    _trace({ step: "share sheet open", part: sr.part });
+    const q=saveQueueRef.current; if(!q||q.sharing||!q.pending.length) return;
+    const batch=q.pending.slice(0,SAVE_BATCH);
+    q.sharing=true; queueShow(q);
+    _trace({ step: "share sheet open", sharing: batch.length });
     try {
-      await navigator.share({files:sr.files});
-      if(saveResolveRef.current) saveResolveRef.current("next");
+      await navigator.share({files:batch});
+      q.pending.splice(0,batch.length);
+      batch.forEach(f=>{ q.bytes-=f.size; });
+      q.saved+=batch.length;
     } catch(err) {
-      // Cancelled share sheet: keep the card so the user can try again or stop.
-      if(err&&err.name==="AbortError") return;
-      setExportError("Couldn't open the share sheet -- "+(err&&err.message||"try again")+". Try selecting fewer photos.");
-      if(saveResolveRef.current) saveResolveRef.current("stop");
+      // Cancelled share sheet: the photos stay ready to save.
+      if(!(err&&err.name==="AbortError")) {
+        setExportError("Couldn't open the share sheet -- "+(err&&err.message||"try again")+". Try selecting fewer photos.");
+        q.stop=true; q.pending=[]; q.bytes=0;
+      }
+    } finally {
+      q.sharing=false; queueShow(q); queueWake(q);
     }
   };
+  const stopSaveQueue=()=>{ const q=saveQueueRef.current; if(!q) return; q.stop=true; q.pending=[]; q.bytes=0; queueWake(q); };
   const downloadSelected=()=>{
     if(zipping) return;
     const subset=[...selected].filter(i=>{ const r=results[i]; return r&&!r.error&&!r.culled&&r.adj; }).map(i=>results[i]);
@@ -26161,12 +26199,26 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
               return React.createElement("button",{onClick:()=>{ if(!selectMode){ setSelectMode(true); setSelectIntent("collage"); } else setCollageOpen(true); },disabled:!ok,title:!selectMode?"Select which photos to combine into a collage":(selectIntent!=="collage"?"Tap Collage again to pick photos for this action":(n>COLLAGE_MAX_PHOTOS?("Collage supports up to "+COLLAGE_MAX_PHOTOS+" photos -- deselect some to continue"):(n<2?"Select at least 2 photos for a collage":label))),style:{minWidth:0,height:40,display:"flex",alignItems:"center",justifyContent:"center",gap:5,padding:"0 6px",borderRadius:12,border:"1px solid "+(ok&&selectMode?"#06b6d4":BORD),background:ok&&selectMode?"rgba(6,182,212,0.15)":"var(--tint)",color:ok?"var(--text2)":"var(--faint)",fontSize:12,fontWeight:700,cursor:ok?"pointer":"not-allowed",fontFamily:"inherit",whiteSpace:"nowrap",overflow:"hidden"}},React.createElement("span",{style:{color:"#06b6d4",display:"flex"}},React.createElement(Icon,{name:"compare",size:15})),"Collage"); })()
           )
         ),
-        saveReady&&React.createElement("div",{className:"lx-fade",style:{display:"flex",flexDirection:"column",gap:10,padding:"12px 14px",borderRadius:14,border:"1px solid var(--accent)",background:"var(--accent-soft)"}},
-          React.createElement("div",{style:{fontSize:14,fontWeight:800,color:"var(--text)"}},(saveReady.parts>1?"Part "+saveReady.part+" of "+saveReady.parts+" ready":"Ready to save")+" -- "+saveReady.files.length+" photo"+(saveReady.files.length===1?"":"s")),
-          React.createElement("div",{style:{fontSize:12,color:"var(--muted2)",lineHeight:1.4}},"Tap Save, then choose “Save "+saveReady.files.length+" Image"+(saveReady.files.length===1?"":"s")+"” to put them in Photos (or “Save to Files”)."+(saveReady.parts>1?" The next part starts after this one.":"")),
-          React.createElement("div",{style:{display:"grid",gridTemplateColumns:"2fr 1fr",gap:8}},
-            React.createElement("button",{onClick:saveReadyNow,style:{height:42,borderRadius:12,border:"none",background:"var(--accent)",color:"#fff",fontSize:14,fontWeight:800,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:6}},React.createElement(Icon,{name:"download",size:16}),"Save "+saveReady.files.length+" photo"+(saveReady.files.length===1?"":"s")),
-            React.createElement("button",{onClick:()=>{ if(saveResolveRef.current) saveResolveRef.current("stop"); },style:{height:42,borderRadius:12,border:"1px solid "+BORD,background:"var(--tint)",color:"var(--text2)",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},"Stop"))),
+        saveReady&&(function(){
+          const sr=saveReady, n=Math.min(SAVE_BATCH, sr.ready), pl=(k)=>k===1?"":"s";
+          const title=sr.doneAll
+            ? (sr.ready?"All "+sr.total+" photos ready":"All photos saved")
+            : "Preparing "+Math.min(sr.prepared+1,sr.total)+" of "+sr.total+"...";
+          const status=[sr.ready+" ready to save", sr.saved?sr.saved+" saved":null].filter(Boolean).join(" \u00b7 ");
+          const hint=sr.sharing?"Saving... choose \u201cSave "+n+" Image"+pl(n)+"\u201d (or \u201cSave to Files\u201d). Preparing pauses until you're done."
+            : sr.paused?"Paused -- save these first so the iPhone doesn't run out of memory. Preparing resumes right after."
+            : sr.ready?"Tap Save any time -- up to "+SAVE_BATCH+" at a time. "+(sr.doneAll?"":"The rest keep preparing meanwhile.")
+            : "Photos appear here as they're ready -- keep LensAI open on screen.";
+          return React.createElement("div",{className:"lx-fade",style:{display:"flex",flexDirection:"column",gap:10,padding:"12px 14px",borderRadius:14,border:"1px solid var(--accent)",background:"var(--accent-soft)"}},
+            React.createElement("div",{style:{display:"flex",alignItems:"baseline",justifyContent:"space-between",gap:8}},
+              React.createElement("div",{style:{fontSize:14,fontWeight:800,color:"var(--text)"}},title),
+              React.createElement("div",{style:{fontSize:12,fontWeight:700,color:"var(--accent-text)",whiteSpace:"nowrap"}},status)),
+            !sr.doneAll&&React.createElement("div",{style:{height:4,borderRadius:2,background:"var(--tint)",overflow:"hidden"}},React.createElement("div",{style:{height:"100%",width:Math.max(4,sr.prepared/sr.total*100)+"%",background:"var(--accent)",transition:"width 0.4s ease"}})),
+            React.createElement("div",{style:{fontSize:12,color:"var(--muted2)",lineHeight:1.4}},hint),
+            React.createElement("div",{style:{display:"grid",gridTemplateColumns:"2fr 1fr",gap:8}},
+              React.createElement("button",{onClick:saveReadyNow,disabled:!n||sr.sharing,style:{height:42,borderRadius:12,border:"none",background:n&&!sr.sharing?"var(--accent)":"var(--tint)",color:n&&!sr.sharing?"#fff":"var(--faint)",fontSize:14,fontWeight:800,cursor:n&&!sr.sharing?"pointer":"not-allowed",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:6}},React.createElement(Icon,{name:"download",size:16}),n?"Save "+n+" photo"+pl(n):"Waiting..."),
+              React.createElement("button",{onClick:stopSaveQueue,style:{height:42,borderRadius:12,border:"1px solid "+BORD,background:"var(--tint)",color:"var(--text2)",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},"Cancel")));
+        })(),
         selectMode&&React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:8,background:"rgba(24,119,242,0.08)",border:"1px solid rgba(24,119,242,0.3)",borderRadius:10,padding:"6px 8px"}},
           React.createElement("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",gap:6,flexWrap:"wrap"}},
             React.createElement("span",{style:{fontSize:12,color:"#9db2e8",fontWeight:600,marginRight:2}},selected.size?selected.size+" selected":"Tap photos to select"),
