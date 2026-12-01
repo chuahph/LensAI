@@ -22301,6 +22301,20 @@ const ZIP_DOS_TIME = 0, ZIP_DOS_DATE = 0x21; // fixed 1980-01-01 -- fine for a t
 // photo's bytes are ever JS-heap-resident; the accumulated Blob itself is
 // typically backed by the browser's own (often disk/mmap-backed, not pure
 // JS-heap) blob storage, which is what actually relieves the peak.
+// Same add/finish interface as ZipWriter, but keeps each exported photo as
+// its own File -- for iPhone, where the photos go through the share sheet
+// ("Save Images" into Photos, or "Save to Files") instead of a zip download.
+function FileCollector() { this.files = []; this.names = new Map(); }
+FileCollector.prototype.add = function (path, bytes) {
+  let name = path.split("/").pop();
+  if (this.names.has(name)) { const n = this.names.get(name) + 1; this.names.set(name, n); name = name.replace(/(\.[^.]+)$/, "-" + n + "$1"); }
+  else this.names.set(name, 1);
+  const ext = (name.split(".").pop() || "").toLowerCase();
+  const type = ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : "image/jpeg";
+  this.files.push(new File([bytes], name, { type }));
+};
+FileCollector.prototype.finish = function () { return this.files; };
+
 function ZipWriter() {
   this.blob = new Blob([]);
   this.centralParts = [];
@@ -22583,7 +22597,7 @@ async function processPixelsTiled(src, adj, imgStats, opts) {
   }
 }
 
-async function exportOrganizeAgent(results, files, onProgress) {
+async function exportOrganizeAgent(results, files, onProgress, asFiles) {
   const usable = results.filter(r => !r.error && !r.culled && r.adj);
   const byFile = new Map();
   usable.forEach(r => {
@@ -22591,7 +22605,7 @@ async function exportOrganizeAgent(results, files, onProgress) {
     byFile.get(r.fileIndex).push(r);
   });
   const fileIndexes = [...byFile.keys()];
-  const zip = new ZipWriter();
+  const zip = asFiles ? new FileCollector() : new ZipWriter();
   // Real photo names collide constantly once origFolder falls back to
   // scene-group (no EXIF location/date, no folder picker -- the common
   // case for individually-picked phone photos): IMG_1234.jpg from two
@@ -24934,6 +24948,10 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   const [skipFlagged,setSkipFlagged]=useState(false);
   const [zipping,setZipping]=useState(false);
   const [zipProgress,setZipProgress]=useState({done:0,total:0});
+  // iPhone save flow: a finished part waits here until the user taps Save
+  // (the share sheet needs a fresh tap -- see downloadAll).
+  const [saveReady,setSaveReady]=useState(null);
+  const saveResolveRef=useRef(null);
   const [exportError,setExportError]=useState(null);
   const [showLegend,setShowLegend]=useState(false);
   const [editIdx,setEditIdx]=useState(null);
@@ -25718,8 +25736,26 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
       });
       if(cur.length) parts.push(cur);
       const stamp=Date.now(); let offset=0;
+      // iPhone/iPad: a zip handed to an <a download> from the home-screen app
+      // opens a viewer that reloads the app when closed (looks like a crash,
+      // and nothing is saved), and a second part started without a fresh tap
+      // is silently blocked. So there each part's photos go through the share
+      // sheet instead -- "Save N Images" puts them straight into Photos, or
+      // "Save to Files" -- one tap per part.
+      const ua=navigator.userAgent||"";
+      const ios=/iPhone|iPad|iPod/.test(ua)||(/Macintosh/.test(ua)&&(navigator.maxTouchPoints||0)>1);
+      let viaShare=false;
+      try { viaShare=ios&&!!navigator.canShare&&navigator.canShare({files:[new File([new Uint8Array(1)],"t.jpg",{type:"image/jpeg"})]}); } catch(e) {}
       for(let k=0;k<parts.length;k++){
         const part=parts[k], base=offset;
+        if(viaShare){
+          let out=await withScratchLock(()=>exportOrganizeAgent(part, files, (done)=>setZipProgress({done:base+done,total:usable.length,part:k+1,parts:parts.length}), true));
+          offset+=part.length;
+          const go=await new Promise(res=>{ saveResolveRef.current=res; setSaveReady({files:out,part:k+1,parts:parts.length}); });
+          out=null; setSaveReady(null); saveResolveRef.current=null;
+          if(go==="stop") break;
+          continue;
+        }
         let blob=await withScratchLock(()=>exportOrganizeAgent(part, files, (done)=>setZipProgress({done:base+done,total:usable.length,part:k+1,parts:parts.length})));
         offset+=part.length;
         const url=URL.createObjectURL(blob); blob=null;
@@ -25741,6 +25777,18 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
       // overlay over what should just be a failed export.
       setExportError("Zip export failed -- "+(err&&err.message||"try again")+". Try a smaller batch or fewer goals.");
     } finally { setZipping(false); releaseWakeLock(); }
+  };
+  const saveReadyNow=async()=>{
+    const sr=saveReady; if(!sr) return;
+    try {
+      await navigator.share({files:sr.files});
+      if(saveResolveRef.current) saveResolveRef.current("next");
+    } catch(err) {
+      // Cancelled share sheet: keep the card so the user can try again or stop.
+      if(err&&err.name==="AbortError") return;
+      setExportError("Couldn't open the share sheet -- "+(err&&err.message||"try again")+". Try selecting fewer photos.");
+      if(saveResolveRef.current) saveResolveRef.current("stop");
+    }
   };
   const downloadSelected=()=>{
     if(zipping) return;
@@ -25865,7 +25913,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
               // entering the picker), same as Share's own gating.
               const all=shareableIdxs();
               const ok=selectMode?(selected.size>0&&!zipping&&selectIntent==="download"):(all.length>0);
-              return React.createElement("button",{onClick:()=>{ if(!selectMode){ setSelectMode(true); setSelectIntent("download"); } else downloadSelected(); },disabled:!ok,title:!selectMode?"Select which photos to bundle into one zip (Export/Organize Agent)":(selectIntent!=="download"?"Tap Download again to pick photos for this action":(selected.size?"Bundle the "+selected.size+" selected photo"+(selected.size===1?"":"s")+" into one zip":"Select at least 1 photo to download")),style:{minWidth:0,height:40,display:"flex",alignItems:"center",justifyContent:"center",gap:5,padding:"0 6px",borderRadius:12,border:"1px solid "+(ok?"transparent":BORD),background:ok?"var(--accent)":"var(--tint)",color:ok?"#fff":"var(--faint)",fontSize:12,fontWeight:700,cursor:ok?"pointer":"not-allowed",fontFamily:"inherit",opacity:zipping?0.6:1,whiteSpace:"nowrap",overflow:"hidden",boxShadow:ok?"0 4px 14px rgba(99,102,241,0.3)":"none"}},!zipping&&React.createElement(Icon,{name:"download",size:15}),zipping?(zipProgress.total?"Zipping "+zipProgress.done+"/"+zipProgress.total:"Preparing…"):(selectMode?"Download "+(selected.size||""):"Download"));
+              return React.createElement("button",{onClick:()=>{ if(!selectMode){ setSelectMode(true); setSelectIntent("download"); } else downloadSelected(); },disabled:!ok,title:!selectMode?"Select which photos to bundle into one zip (Export/Organize Agent)":(selectIntent!=="download"?"Tap Download again to pick photos for this action":(selected.size?"Bundle the "+selected.size+" selected photo"+(selected.size===1?"":"s")+" into one zip":"Select at least 1 photo to download")),style:{minWidth:0,height:40,display:"flex",alignItems:"center",justifyContent:"center",gap:5,padding:"0 6px",borderRadius:12,border:"1px solid "+(ok?"transparent":BORD),background:ok?"var(--accent)":"var(--tint)",color:ok?"#fff":"var(--faint)",fontSize:12,fontWeight:700,cursor:ok?"pointer":"not-allowed",fontFamily:"inherit",opacity:zipping?0.6:1,whiteSpace:"nowrap",overflow:"hidden",boxShadow:ok?"0 4px 14px rgba(99,102,241,0.3)":"none"}},!zipping&&React.createElement(Icon,{name:"download",size:15}),zipping?(zipProgress.total?"Preparing "+zipProgress.done+"/"+zipProgress.total:"Preparing…"):(selectMode?"Download "+(selected.size||""):"Download"));
             })(),
             (function(){
               // Mirrors Share/Download: the first tap just opens the same
@@ -25882,6 +25930,12 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
               return React.createElement("button",{onClick:()=>{ if(!selectMode){ setSelectMode(true); setSelectIntent("collage"); } else setCollageOpen(true); },disabled:!ok,title:!selectMode?"Select which photos to combine into a collage":(selectIntent!=="collage"?"Tap Collage again to pick photos for this action":(n>COLLAGE_MAX_PHOTOS?("Collage supports up to "+COLLAGE_MAX_PHOTOS+" photos -- deselect some to continue"):(n<2?"Select at least 2 photos for a collage":label))),style:{minWidth:0,height:40,display:"flex",alignItems:"center",justifyContent:"center",gap:5,padding:"0 6px",borderRadius:12,border:"1px solid "+(ok&&selectMode?"#06b6d4":BORD),background:ok&&selectMode?"rgba(6,182,212,0.15)":"var(--tint)",color:ok?"var(--text2)":"var(--faint)",fontSize:12,fontWeight:700,cursor:ok?"pointer":"not-allowed",fontFamily:"inherit",whiteSpace:"nowrap",overflow:"hidden"}},React.createElement("span",{style:{color:"#06b6d4",display:"flex"}},React.createElement(Icon,{name:"compare",size:15})),"Collage"); })()
           )
         ),
+        saveReady&&React.createElement("div",{className:"lx-fade",style:{display:"flex",flexDirection:"column",gap:10,padding:"12px 14px",borderRadius:14,border:"1px solid var(--accent)",background:"var(--accent-soft)"}},
+          React.createElement("div",{style:{fontSize:14,fontWeight:800,color:"var(--text)"}},(saveReady.parts>1?"Part "+saveReady.part+" of "+saveReady.parts+" ready":"Ready to save")+" -- "+saveReady.files.length+" photo"+(saveReady.files.length===1?"":"s")),
+          React.createElement("div",{style:{fontSize:12,color:"var(--muted2)",lineHeight:1.4}},"Tap Save, then choose “Save "+saveReady.files.length+" Image"+(saveReady.files.length===1?"":"s")+"” to put them in Photos (or “Save to Files”)."+(saveReady.parts>1?" The next part starts after this one.":"")),
+          React.createElement("div",{style:{display:"grid",gridTemplateColumns:"2fr 1fr",gap:8}},
+            React.createElement("button",{onClick:saveReadyNow,style:{height:42,borderRadius:12,border:"none",background:"var(--accent)",color:"#fff",fontSize:14,fontWeight:800,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:6}},React.createElement(Icon,{name:"download",size:16}),"Save "+saveReady.files.length+" photo"+(saveReady.files.length===1?"":"s")),
+            React.createElement("button",{onClick:()=>{ if(saveResolveRef.current) saveResolveRef.current("stop"); },style:{height:42,borderRadius:12,border:"1px solid "+BORD,background:"var(--tint)",color:"var(--text2)",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},"Stop"))),
         selectMode&&React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:8,background:"rgba(24,119,242,0.08)",border:"1px solid rgba(24,119,242,0.3)",borderRadius:10,padding:"6px 8px"}},
           React.createElement("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",gap:6,flexWrap:"wrap"}},
             React.createElement("span",{style:{fontSize:12,color:"#9db2e8",fontWeight:600,marginRight:2}},selected.size?selected.size+" selected":"Tap photos to select"),
