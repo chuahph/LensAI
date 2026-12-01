@@ -22406,10 +22406,21 @@ function _makeLock() {
 // planes (~3x the pixel buffer), so a 48MP photo (~576MB peak) stays at 1 while
 // a 12MP photo (~144MB) can run several. Conservative on purpose: a too-high
 // count would reintroduce the out-of-memory tab crash this export just fixed.
+// Phones/tablets (iOS Safari especially) kill the tab at roughly 1-1.5GB for
+// the WHOLE page, and the app + batch results already use a good share of it.
+function _isMobileDevice() {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  return /iPhone|iPad|iPod|Android|Mobile/i.test(ua) || (/Macintosh/.test(ua) && (navigator.maxTouchPoints || 0) > 1);
+}
 function _renderConcurrency(maxMP) {
   const cores = Math.max(1, (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2);
-  const perPhotoMB = Math.max(1, maxMP * 12);
-  const budgetMB = 720;
+  // Measured peak per in-flight full-res render: decoded bitmap + full-res
+  // ImageData + worker input/snapshot/luma/output + returned buffer + output
+  // canvas + encode -- ~32 bytes per pixel, i.e. ~32MB per megapixel (the old
+  // 12MB/MP estimate let a 12MP phone batch run 3 lanes, ~1.2GB at peak).
+  const perPhotoMB = Math.max(1, maxMP * 32);
+  const budgetMB = _isMobileDevice() ? 420 : 1100;
   const byMem = Math.max(1, Math.floor(budgetMB / perPhotoMB));
   return Math.max(1, Math.min(byMem, cores - 1, 4));
 }
@@ -23561,7 +23572,7 @@ const CROP_RATIOS = [
 // Bump this on every merge to main so the build date/time is visible in
 // the UI (header, next to the logo) -- update to today's date and the
 // merge time whenever a change lands on main.
-const APP_BUILD = "2026-12-01 07:42";
+const APP_BUILD = "2026-12-01 09:58";
 
 function App() {
   const canvasRef    = useRef(null);
@@ -24767,8 +24778,35 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   const folderInputRef=useRef(null);
   const addFileInputRef=useRef(null);
   const [files,setFiles]=useState([]);
-  const fileThumbs=React.useMemo(()=>files.slice(0,12).map(f=>{ try{ return URL.createObjectURL(f); }catch(e){ return null; } }),[files]);
-  useEffect(()=>()=>fileThumbs.forEach(u=>{ if(u) try{ URL.revokeObjectURL(u); }catch(e){} }),[fileThumbs]);
+  // Tiny (112px) JPEG thumbnails for the picked-photos strip. Never point an
+  // <img> at the original file: the browser would keep every full-size decode
+  // (~48MB per 12MP photo) resident just to paint a 56px square, which on an
+  // iPhone is enough to get the tab killed before the batch even runs.
+  // Decoded one at a time and closed straight away.
+  const [fileThumbs,setFileThumbs]=useState([]);
+  useEffect(()=>{
+    let cancelled=false;
+    const pick=files.slice(0,12);
+    setFileThumbs(pick.map(()=>null));
+    (async()=>{
+      for(let i=0;i<pick.length&&!cancelled;i++){
+        let bm=null, url=null;
+        try{
+          try{ bm=await createImageBitmap(pick[i],{resizeWidth:112,resizeQuality:"medium"}); }catch(e){ bm=null; }
+          if(!bm||bm.width>400) { if(bm&&bm.close) bm.close(); bm=await decodeAgent(pick[i]); }
+          const k=112/Math.min(bm.width,bm.height), c=document.createElement("canvas");
+          c.width=Math.max(1,Math.round(bm.width*k)); c.height=Math.max(1,Math.round(bm.height*k));
+          c.getContext("2d").drawImage(bm,0,0,c.width,c.height);
+          url=c.toDataURL("image/jpeg",0.7); c.width=0; c.height=0;
+        }catch(e){ url=null; }
+        finally{ if(bm&&typeof bm.close==="function") bm.close(); }
+        if(cancelled) return;
+        setFileThumbs(prev=>{ const n=prev.slice(); n[i]=url; return n; });
+        await new Promise(r=>setTimeout(r,0));
+      }
+    })();
+    return ()=>{ cancelled=true; };
+  },[files]);
   // Multiple goals can be selected at once: each selected goal produces
   // its own exported variant per photo, so e.g. picking both "Smart HDR"
   // and "Nature" yields 2 variants per photo to compare and pick from.
