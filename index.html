@@ -23572,7 +23572,7 @@ const CROP_RATIOS = [
 // Bump this on every merge to main so the build date/time is visible in
 // the UI (header, next to the logo) -- update to today's date and the
 // merge time whenever a change lands on main.
-const APP_BUILD = "2026-12-01 09:58";
+const APP_BUILD = "2026-12-01 18:17";
 
 function App() {
   const canvasRef    = useRef(null);
@@ -24763,16 +24763,67 @@ function Spin(){
 // itself to ~1 request/second per distinct GPS coordinate (Nominatim's
 // usage policy), and "Download all" full-renders every result at full
 // resolution sequentially before zipping. Both scale linearly with photo
-// count, so this is raised generously from the old full-res-driven 30,
-// but still capped well short of making either of those a multi-minute
-// wait for a single run.
-const BATCH_PHOTO_LIMIT = 100;
+// count.
+// Locked to 30, sized for the worst case: 48MP photos on an iPhone, where
+// Safari reloads the tab at roughly 1.2-1.5GB for the whole page. Measured
+// (page process): app + vision model at rest ~0.28GB, +3.4MB per batch photo
+// (results, previews, tiles), and ~0.7GB transient while one 48MP photo is
+// rendered at full resolution for the zip, plus the zip parts in flight. At
+// 30 photos that peaks around 1.1-1.2GB; 50 x 48MP is what crashed on device.
+const BATCH_PHOTO_LIMIT = 30;
 
 // Goal-based batch agent UI: pick a goal + a pile of photos, tap Run, and
 // every photo gets analyzed/corrected (and optionally HDR-enhanced) on its
 // own via batchProcessFile -- no per-photo interaction. Fully self-contained
 // (its own state, own file input) so it can sit on top of the main editor
 // without touching whatever photo is currently open there.
+// Batch grid tiles. A result's `thumb` is a 960px preview (it doubles as the
+// Reanalyze modal's interim image), and an <img> keeps its full decode
+// resident -- ~2.8MB per tile, so a 50-100 photo grid alone cost 150-300MB
+// on top of everything else. Tiles instead show a 360px copy, made from the
+// preview one at a time (serialized, so a big grid never decodes dozens at
+// once) and cached by source so re-renders are free.
+const _tileCache = new Map();
+let _tileChain = Promise.resolve();
+function _makeTile(src) {
+  const job = _tileChain.then(() => new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const k = Math.min(1, 360 / Math.max(1, img.naturalWidth));
+        const c = document.createElement("canvas");
+        c.width = Math.max(1, Math.round(img.naturalWidth * k)); c.height = Math.max(1, Math.round(img.naturalHeight * k));
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        const url = c.toDataURL("image/jpeg", 0.78); c.width = 0; c.height = 0;
+        resolve(url);
+      } catch (e) { resolve(src); }
+      img.src = "";
+    };
+    img.onerror = () => resolve(src);
+    img.src = src;
+  }));
+  _tileChain = job.then(() => {}, () => {});
+  return job;
+}
+function TileImg({ src, style, onClick, title }) {
+  const [tile, setTile] = useState(() => (src && _tileCache.get(src)) || null);
+  useEffect(() => {
+    if (!src) { setTile(null); return; }
+    const hit = _tileCache.get(src);
+    if (hit) { setTile(hit); return; }
+    let dead = false;
+    setTile(null);
+    _makeTile(src).then(u => {
+      _tileCache.set(src, u);
+      if (_tileCache.size > 400) _tileCache.delete(_tileCache.keys().next().value);
+      if (!dead) setTile(u);
+    });
+    return () => { dead = true; };
+  }, [src]);
+  if (!tile) return React.createElement("div", { onClick, title, style: Object.assign({}, style, { background: "var(--surf2)" }) });
+  return React.createElement("img", { src: tile, alt: "", onClick, title, style });
+}
+
 function BatchAgent({onClose,onCloseApp,initialGoals}){
   const fileInputRef=useRef(null);
   const folderInputRef=useRef(null);
@@ -25228,8 +25279,10 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
     // Folder picks (webkitdirectory) hand back every file under the tree,
     // including non-images and OS cruft like .DS_Store -- filter down to
     // images only so a folder of mixed assets doesn't choke the pipeline.
-    const list=Array.from(e.target.files||[]).filter(f=>f.type.startsWith("image/"));
+    const all=Array.from(e.target.files||[]).filter(f=>f.type.startsWith("image/"));
+    const list=all.slice(0,BATCH_PHOTO_LIMIT);
     setFiles(list); setResults([]);
+    setExportError(all.length>list.length?("Only the first "+BATCH_PHOTO_LIMIT+" of "+all.length+" photos were added -- batches are limited to "+BATCH_PHOTO_LIMIT+" photos so the app doesn't run out of memory. Run the rest as another batch."):null);
     // A fresh batch invalidates any previous share selection -- the old
     // indices point at results that no longer exist.
     exitSelect();
@@ -25325,7 +25378,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
     if(actuallyAdded<=0) return; // already at the cap
     setFiles(combined);
     if(actuallyAdded<added.length){
-      setExportError("Only "+actuallyAdded+" of "+added.length+" new photo"+(added.length>1?"s":"")+" added -- batches are capped at "+BATCH_PHOTO_LIMIT+" total.");
+      setExportError("Only "+actuallyAdded+" of "+added.length+" new photo"+(added.length>1?"s":"")+" added -- batches are limited to "+BATCH_PHOTO_LIMIT+" photos so the app doesn't run out of memory.");
     }
     if(results.length>0){
       const newIndices=Array.from({length:actuallyAdded},(_,k)=>startIdx+k);
@@ -25577,21 +25630,47 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   // through the same select-first flow as Share/Collage, zip only the
   // photos actually picked instead of always the whole batch.
   const downloadAll=async(subset)=>{
-    setZipping(true); setZipProgress({done:0,total:0}); setExportError(null);
+    setZipping(true); setZipProgress({done:0,total:0,part:1,parts:1}); setExportError(null);
     acquireWakeLock(); // keep the screen awake for the whole zip build -- iOS
     // throttles JS in a backgrounded/sleeping tab, which silently slows
     // (or stalls) the full-res render + zip-assembly loop below.
     try {
-      const blob=await withScratchLock(()=>exportOrganizeAgent(subset||results, files, (done,total)=>setZipProgress({done,total})));
-      const url=URL.createObjectURL(blob);
-      const a=document.createElement("a");
-      a.href=url; a.download="lensai-batch-"+Date.now()+".zip";
-      document.body.appendChild(a); a.click(); a.remove();
-      // See saveImg's matching comment -- don't revoke before a native
-      // "Save As" picker has had a chance to resolve. Matters most here:
-      // the zip is the biggest of the three downloads and the most likely
-      // to have a user spend real time picking a folder for it.
-      setTimeout(()=>URL.revokeObjectURL(url), 30000);
+      // The zip is assembled in memory, so its size grows with every photo
+      // (~3-7MB each); on a phone a 50-photo zip plus the in-flight full-res
+      // render was enough to get the tab killed. Split big selections into
+      // parts of at most PART_MAX photos, each built, handed to the browser
+      // as its own download and released before the next one -- peak memory
+      // then stays the same however many photos are picked. Variants of the
+      // same source photo stay in one part so it's decoded only once.
+      const usable=(subset||results).filter(r=>!r.error&&!r.culled&&r.adj);
+      // Also capped by source bytes: a 48MP photo's export is ~4x a 12MP
+      // one, so a part of 48MP photos holds ~4 instead of 15.
+      const mobile=_isMobileDevice();
+      const PART_MAX=mobile?15:40, PART_BYTES=(mobile?40:200)*1024*1024;
+      const byFile=new Map(); usable.forEach(r=>{ if(!byFile.has(r.fileIndex)) byFile.set(r.fileIndex,[]); byFile.get(r.fileIndex).push(r); });
+      const parts=[]; let cur=[], curBytes=0;
+      byFile.forEach((group,fi)=>{
+        const f=files[fi], b=(f&&f.size||0)*group.length;
+        if(cur.length&&(cur.length+group.length>PART_MAX||curBytes+b>PART_BYTES)){ parts.push(cur); cur=[]; curBytes=0; }
+        cur=cur.concat(group); curBytes+=b;
+      });
+      if(cur.length) parts.push(cur);
+      const stamp=Date.now(); let offset=0;
+      for(let k=0;k<parts.length;k++){
+        const part=parts[k], base=offset;
+        let blob=await withScratchLock(()=>exportOrganizeAgent(part, files, (done)=>setZipProgress({done:base+done,total:usable.length,part:k+1,parts:parts.length})));
+        offset+=part.length;
+        const url=URL.createObjectURL(blob); blob=null;
+        const a=document.createElement("a");
+        a.href=url; a.download="lensai-batch-"+stamp+(parts.length>1?"-part"+(k+1)+"of"+parts.length:"")+".zip";
+        document.body.appendChild(a); a.click(); a.remove();
+        // Don't revoke before a native "Save As" picker has had a chance to
+        // resolve (see saveImg's matching comment).
+        setTimeout(()=>URL.revokeObjectURL(url), 30000);
+        // Give the browser a moment to start saving this part before the
+        // next one's renders compete with it for memory.
+        if(k<parts.length-1) await new Promise(r=>setTimeout(r,1500));
+      }
     } catch (err) {
       // Same fix as downloadOne/saveImg -- a failed full-res render
       // partway through the zip (one bad file, a huge-canvas allocation
@@ -25662,7 +25741,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
           files.length>0&&React.createElement("button",{onClick:()=>addFileInputRef.current&&addFileInputRef.current.click(),disabled:busy||files.length>=BATCH_PHOTO_LIMIT,title:files.length>=BATCH_PHOTO_LIMIT?"Already at the "+BATCH_PHOTO_LIMIT+"-photo cap for a single batch":"Add more photos without losing what's already selected"+(results.length>0?" -- new ones are analyzed and merged in right away":""),style:{flex:"1 1 auto",display:"flex",alignItems:"center",justifyContent:"center",gap:7,height:44,padding:"0 14px",borderRadius:12,border:"1px solid rgba(99,102,241,0.4)",background:"var(--accent-soft)",color:"var(--accent-text)",fontSize:13,fontWeight:700,cursor:(busy||files.length>=BATCH_PHOTO_LIMIT)?"not-allowed":"pointer",fontFamily:"inherit",whiteSpace:"nowrap",opacity:(busy||files.length>=BATCH_PHOTO_LIMIT)?0.5:1}},React.createElement(Icon,{name:"plus",size:17}),"Add")
         ),
         overLimit&&React.createElement("div",{style:{fontSize:12,color:"#fca5a5",background:"rgba(248,113,113,0.1)",border:"1px solid rgba(248,113,113,0.3)",borderRadius:10,padding:"8px 11px",lineHeight:1.5}},
-          files.length+" photos selected -- batches are capped at "+BATCH_PHOTO_LIMIT+" at a time to keep a single run from taking too long (location lookups and full-resolution downloads are processed one photo at a time). Remove some photos, or run this batch in smaller groups."
+          files.length+" photos selected -- batches are limited to "+BATCH_PHOTO_LIMIT+" photos so the app doesn't run out of memory. Run the rest as another batch."
         ),
         React.createElement("div",null,
           React.createElement("div",{style:{display:"flex",alignItems:"center",gap:6,marginBottom:6}},
@@ -25694,7 +25773,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
         React.createElement("button",{onClick:run,disabled:!files.length||!goals.length||busy||overLimit,style:{height:50,padding:"0 14px",borderRadius:14,border:(results.length&&!busy)?"1px solid "+BORD:"none",background:(!files.length||!goals.length||busy||overLimit)?"rgba(99,102,241,0.2)":results.length?"var(--tint)":"var(--accent)",boxShadow:(!files.length||!goals.length||busy||overLimit||results.length)?"none":"0 6px 18px rgba(99,102,241,0.3)",color:(results.length&&!busy)?"var(--text2)":"#fff",fontSize:15,fontWeight:700,cursor:(!files.length||!goals.length||busy||overLimit)?"not-allowed":"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:8}},busy?React.createElement(React.Fragment,null,React.createElement(Spin,null),"Processing "+progress+"/"+progressTotal+(stage?" • "+STAGE_LABELS[stage]:"")+"..."):React.createElement(React.Fragment,null,React.createElement(Icon,{name:"sparkle",size:18}),results.length?"Run again":files.length?"Enhance "+files.length+" photo"+(files.length>1?"s":""):"Run batch")),
         busy&&progressTotal>0&&React.createElement("div",{role:"progressbar","aria-valuemin":0,"aria-valuemax":progressTotal,"aria-valuenow":progress,style:{height:4,borderRadius:2,background:"var(--tint)",overflow:"hidden",marginTop:-6}},React.createElement("div",{style:{height:"100%",width:Math.min(100,Math.max(4,(progress-1+(stage?0.5:0))/progressTotal*100))+"%",background:"linear-gradient(90deg,#6366f1,#a855f7)",transition:"width 0.4s ease"}})),
         results.length>0&&React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:6}},
-          React.createElement("div",{style:{display:"flex",alignItems:"baseline",gap:8,marginTop:4}},React.createElement("div",{style:{fontSize:16,fontWeight:800,fontFamily:"'Space Grotesk',system-ui",color:"var(--text)"}},"Results"),React.createElement("div",{style:{fontSize:12,color:"var(--muted2)"}},busy?(doneCount+" ready so far"):(doneCount+" ready"+(culledCount?" · "+culledCount+" skipped":"")))),
+          React.createElement("div",{style:{display:"flex",alignItems:"baseline",gap:8,marginTop:4}},React.createElement("div",{style:{fontSize:16,fontWeight:800,fontFamily:"'Space Grotesk',system-ui",color:"var(--text)"}},"Results"),React.createElement("div",{style:{fontSize:12,color:"var(--muted2)"}},busy?(doneCount+" ready so far"):zipping?("Saving"+(zipProgress.parts>1?" part "+zipProgress.part+" of "+zipProgress.parts:"")+" -- keep the screen on"):(doneCount+" ready"+(culledCount?" · "+culledCount+" skipped":"")))),
           !busy&&doneCount>0&&React.createElement("div",{style:{display:"flex",gap:6}},
             // Full-width row of 4 equal-size buttons (flex:1 each). Outside
             // select mode all four just open it (Select/Share/Download/
@@ -25724,7 +25803,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
               // entering the picker), same as Share's own gating.
               const all=shareableIdxs();
               const ok=selectMode?(selected.size>0&&!zipping&&selectIntent==="download"):(all.length>0);
-              return React.createElement("button",{onClick:()=>{ if(!selectMode){ setSelectMode(true); setSelectIntent("download"); } else downloadSelected(); },disabled:!ok,title:!selectMode?"Select which photos to bundle into one zip (Export/Organize Agent)":(selectIntent!=="download"?"Tap Download again to pick photos for this action":(selected.size?"Bundle the "+selected.size+" selected photo"+(selected.size===1?"":"s")+" into one zip":"Select at least 1 photo to download")),style:{flex:1,minWidth:0,height:40,display:"flex",alignItems:"center",justifyContent:"center",gap:5,padding:"0 4px",borderRadius:12,border:"1px solid "+(ok?"transparent":BORD),background:ok?"var(--accent)":"var(--tint)",color:ok?"#fff":"var(--faint)",fontSize:12,fontWeight:700,cursor:ok?"pointer":"not-allowed",fontFamily:"inherit",opacity:zipping?0.6:1,whiteSpace:"nowrap",overflow:"hidden",boxShadow:ok?"0 4px 14px rgba(99,102,241,0.3)":"none"}},!zipping&&React.createElement(Icon,{name:"download",size:15}),zipping?"Zipping "+zipProgress.done+"/"+zipProgress.total+"...":(selectMode?"Download "+(selected.size||""):"Download"));
+              return React.createElement("button",{onClick:()=>{ if(!selectMode){ setSelectMode(true); setSelectIntent("download"); } else downloadSelected(); },disabled:!ok,title:!selectMode?"Select which photos to bundle into one zip (Export/Organize Agent)":(selectIntent!=="download"?"Tap Download again to pick photos for this action":(selected.size?"Bundle the "+selected.size+" selected photo"+(selected.size===1?"":"s")+" into one zip":"Select at least 1 photo to download")),style:{flex:1,minWidth:0,height:40,display:"flex",alignItems:"center",justifyContent:"center",gap:5,padding:"0 4px",borderRadius:12,border:"1px solid "+(ok?"transparent":BORD),background:ok?"var(--accent)":"var(--tint)",color:ok?"#fff":"var(--faint)",fontSize:12,fontWeight:700,cursor:ok?"pointer":"not-allowed",fontFamily:"inherit",opacity:zipping?0.6:1,whiteSpace:"nowrap",overflow:"hidden",boxShadow:ok?"0 4px 14px rgba(99,102,241,0.3)":"none"}},!zipping&&React.createElement(Icon,{name:"download",size:15}),zipping?"Zipping "+zipProgress.done+"/"+zipProgress.total:(selectMode?"Download "+(selected.size||""):"Download"));
             })(),
             (function(){
               // Mirrors Share/Download: the first tap just opens the same
@@ -25780,7 +25859,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
               ? React.createElement("div",{style:{aspectRatio:"4 / 3",display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,color:"#f87171",padding:6,textAlign:"center"}},"Failed")
               : r.culled
               ? React.createElement("div",{title:(r.cullReasons||[]).join(", "),style:{aspectRatio:"4 / 3",display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,color:"#fbbf24",padding:6,textAlign:"center"}},"Skipped: "+(r.cullReasons||[]).join(", "))
-              : React.createElement("img",{src:r.thumb,onClick:()=>selectMode?toggleSelected(ridx):openEdit(ridx),title:selectMode?"Tap to select":"Tap to reanalyze with a different HDR type",style:{width:"100%",aspectRatio:"4 / 3",height:"auto",objectFit:"cover",display:"block",cursor:"pointer",opacity:selectable&&!isSel?0.7:1,background:"#000"}}),
+              : React.createElement(TileImg,{src:r.thumb,onClick:()=>selectMode?toggleSelected(ridx):openEdit(ridx),title:selectMode?"Tap to select":"Tap to reanalyze with a different HDR type",style:{width:"100%",aspectRatio:"4 / 3",height:"auto",objectFit:"cover",display:"block",cursor:"pointer",opacity:selectable&&!isSel?0.7:1,background:"#000"}}),
             selectable&&React.createElement("div",{onClick:()=>toggleSelected(ridx),style:{position:"absolute",top:4,left:4,width:20,height:20,borderRadius:"50%",border:"2px solid #fff",background:isSel?"#1877f2":"rgba(0,0,0,0.35)",color:"#fff",fontSize:12,fontWeight:900,display:"flex",alignItems:"center",justifyContent:"center",cursor:"pointer",boxShadow:"0 1px 4px rgba(0,0,0,0.5)"}},isSel?"✓":""),
             !selectMode&&!r.error&&!r.culled&&React.createElement("button",{onClick:()=>downloadOne(r),disabled:downloadingIdx===ridx,title:"Download","aria-label":"Download",style:{position:"absolute",bottom:6,right:6,width:34,height:34,borderRadius:"50%",border:"1px solid rgba(255,255,255,0.18)",background:"rgba(6,8,15,0.62)",backdropFilter:"blur(8px)",WebkitBackdropFilter:"blur(8px)",color:"#fff",fontSize:12,cursor:downloadingIdx===ridx?"wait":"pointer",display:"flex",alignItems:"center",justifyContent:"center"}},downloadingIdx===ridx?React.createElement(Spin,null):React.createElement(Icon,{name:"download",size:16})),
             !selectMode&&!r.error&&!r.culled&&React.createElement("button",{onClick:()=>openShareFor(r),disabled:sharePrepIdx===ridx,title:"Share to Facebook","aria-label":"Share to Facebook",style:{position:"absolute",bottom:6,right:46,width:34,height:34,borderRadius:"50%",border:"1px solid rgba(255,255,255,0.18)",background:"rgba(24,119,242,0.85)",color:"#fff",fontSize:12,fontWeight:900,fontFamily:"Georgia,'Times New Roman',serif",cursor:sharePrepIdx===ridx?"wait":"pointer",display:"flex",alignItems:"center",justifyContent:"center"}},sharePrepIdx===ridx?React.createElement(Spin,null):"f"),
