@@ -23846,8 +23846,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.3.1";
-const APP_BUILD = "2026-12-02 07:25";
+const APP_VERSION = "2.3.2";
+const APP_BUILD = "2026-12-02 07:27";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -24896,7 +24896,7 @@ return (React.createElement("div",{style:{display:"flex",flexDirection:"column",
       : (c.job||"working");
     const size=[c.px&&("photo "+c.px+" px"), c.out&&("output "+c.out), c.mb&&(c.mb+" MB file")].filter(Boolean).join(" · ");
     const mins=c.started&&c.t?Math.max(0,Math.round((c.t-c.started)/1000)):null;
-    return React.createElement("div",{role:"alert",className:"lx-fade",style:{position:"fixed",top:"calc(env(safe-area-inset-top, 0px) + 64px)",left:12,right:12,zIndex:1000,maxWidth:520,margin:"0 auto",padding:"14px 16px",borderRadius:16,background:"var(--surf, #fff)",border:"1px solid #f59e0b",boxShadow:"0 12px 32px rgba(0,0,0,0.25)",color:"var(--text)",display:"flex",flexDirection:"column",gap:8}},
+    return React.createElement("div",{role:"alert",style:{position:"fixed",top:"calc(env(safe-area-inset-top, 0px) + 64px)",left:12,right:12,zIndex:1000,maxWidth:520,margin:"0 auto",padding:"14px 16px",borderRadius:16,background:"var(--surf, #fff)",border:"1px solid #f59e0b",boxShadow:"0 12px 32px rgba(0,0,0,0.25)",color:"var(--text)",display:"flex",flexDirection:"column",gap:8}},
       React.createElement("div",{style:{fontSize:15,fontWeight:800}},"LensAI closed unexpectedly last time"),
       React.createElement("div",{style:{fontSize:13,lineHeight:1.45,color:"var(--text2)"}},"It stopped while "+what+"."+(size?" ("+size+")":"")+(mins!=null?" "+mins+"s into the job.":"")),
       c.hidden&&React.createElement("div",{style:{fontSize:12,lineHeight:1.4,color:"var(--muted2)"}},"The app had been switched away from (screen locked or another app opened) -- iOS often closes background apps to free memory. Keep LensAI open on screen until it finishes."),
@@ -26164,7 +26164,10 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
             // previously only the one you entered with did, so e.g.
             // Download did nothing after starting with Apply HDR.
             const n=selected.size, all=shareableIdxs();
-            const actBtn=(key,{icon,iconColor,label,onClick,enabled,active,title,busyLabel})=>React.createElement("button",{key,onClick,disabled:!enabled,title,"aria-pressed":!!active,
+            const actBtn=(key,{icon,iconColor,label,onClick,enabled:canRun,active:act,title,busyLabel})=>{
+              // A running action (spinner + progress) shows as active, not faded.
+              const enabled=canRun||!!busyLabel, active=act||!!busyLabel;
+              return React.createElement("button",{key,onClick,disabled:!canRun,title,"aria-pressed":!!active,
               style:{minWidth:0,height:44,display:"flex",alignItems:"center",justifyContent:"center",gap:7,padding:"0 8px",borderRadius:12,
                 border:"1.5px solid "+(active&&enabled?"var(--accent)":"var(--bord)"),
                 background:active&&enabled?"var(--accent)":"var(--surf)",
@@ -26173,6 +26176,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
                 opacity:enabled?1:0.45,fontSize:13,fontWeight:700,cursor:enabled?"pointer":"not-allowed",fontFamily:"inherit",whiteSpace:"nowrap",overflow:"hidden"}},
               busyLabel?React.createElement(Spin,null):React.createElement("span",{style:{display:"flex",color:active&&enabled?"#fff":iconColor}},React.createElement(Icon,{name:icon,size:16})),
               React.createElement("span",{style:{overflow:"hidden",textOverflow:"ellipsis"}},busyLabel||label));
+            };
             const enter=(intent)=>{ setSelectMode(true); setSelectIntent(intent); };
             const cnt=(k)=>n?" "+k:"";
             return React.createElement("div",{className:"lx-actgrid"},
@@ -26207,7 +26211,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
             : sr.paused?"Paused -- save these first so the iPhone doesn't run out of memory. Preparing resumes right after."
             : sr.ready?"Tap Save any time -- up to "+SAVE_BATCH+" at a time. "+(sr.doneAll?"":"The rest keep preparing meanwhile.")
             : "Photos appear here as they're ready -- keep LensAI open on screen.";
-          return React.createElement("div",{className:"lx-fade",style:{display:"flex",flexDirection:"column",gap:10,padding:"12px 14px",borderRadius:14,border:"1px solid var(--accent)",background:"var(--accent-soft)"}},
+          return React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:10,padding:"12px 14px",borderRadius:14,border:"1px solid var(--accent)",background:"var(--accent-soft)",minWidth:0}},
             React.createElement("div",{style:{display:"flex",alignItems:"baseline",justifyContent:"space-between",gap:8}},
               React.createElement("div",{style:{fontSize:14,fontWeight:800,color:"var(--text)"}},title),
               React.createElement("div",{style:{fontSize:12,fontWeight:700,color:"var(--accent-text)",whiteSpace:"nowrap"}},status)),
