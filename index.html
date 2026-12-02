@@ -18215,7 +18215,7 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
   // Nature/Urban 0.6); adjustments saved before skyBlue existed fall back to
   // full strength for Smart HDR (the only look with hdrPop).
   const hdrN = Math.max(0, Math.min(1, ea.skyBlue != null ? ea.skyBlue : (ea.hdrPop > 0 ? 1 : 0)));
-  const blueLo = 4 - 2 * hdrN, blueHi = 28 - 10 * hdrN;
+  const blueLo = 4 - 4 * hdrN, blueHi = 28 + 4 * hdrN; // wide ramp: a gentle fade-in, so blue gaps keep soft edges
   const chunkRows = _chunkRows(w);
   const sm = (e0, e1, x) => { const t = (x - e0) / (e1 - e0); return t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t); };
   if (hdrN > 0) {
@@ -18280,7 +18280,10 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
       if (wSky >= 0.01) {
         // Deepen existing blue: scale chroma around luma (proportional, so
         // a faint blue only gets a faint lift) and darken slightly for depth.
-        const k = 1 + wSky * (0.55 + contrastN * 0.25 + hdrN * 0.55);
+        // Pale / steel-blue skies (an overcast day's thin blue gaps) get the
+        // extra push; an already deep blue sky needs little more.
+        const pale = 1 - sm(20, 60, b - r);
+        const k = 1 + wSky * (0.55 + contrastN * 0.25 + hdrN * (0.55 + 1.4 * pale));
         const dark = 1 - wSky * (0.10 + hdrN * 0.05) * sm(0.35, 0.8, lum);
         const Yd = Y * dark;
         // Gamut limit: stop deepening before any channel would clip (red
