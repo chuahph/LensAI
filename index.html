@@ -18298,7 +18298,15 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
       const chroma = mx - mn;
       // --- Blue sky weight: blue clearly above red and not below green.
       const blue = sm(blueLo, blueHi, b - r) * sm(-12, 4, b - g) * sm(0.16, 0.32, lum) * (1 - sm(0.9, 0.985, lum));
-      const wSky = blue * yMask * s;
+      let wSky = blue * yMask * s;
+      // Sky seen through a structure (gaps in a lattice tower, between
+      // branches): deepening it there darkens the structure into a heavy
+      // mass, so the blue boost eases off where edges crowd in within 2px.
+      if (wSky > 0.01 && x > 1 && x < w - 2 && y > 1 && y < h - 2) {
+        const c0 = lumaAt(idx), q1 = lumaAt(idx - 8), q2 = lumaAt(idx + 8), q3 = lumaAt(idx - w * 8), q4 = lumaAt(idx + w * 8);
+        const rg = Math.max(c0, q1, q2, q3, q4) - Math.min(c0, q1, q2, q3, q4);
+        wSky *= 1 - 0.7 * sm(20, 50, rg);
+      }
       // --- Cloud weight: bright and low-chroma (white/grey), whatever tint.
       const wCloud = sm(0.5, 0.72, lum) * (1 - sm(18, 42, chroma)) * (1 - blue) * yMask * s;
       if (wSky < 0.01 && wCloud < 0.01) continue;
@@ -19276,7 +19284,9 @@ async function processPixels(src, adj, imgStats, opts) {
         if (bmap) {
           const chB = Math.max(orig[idx],orig[idx+1],orig[idx+2]) - Math.min(orig[idx],orig[idx+1],orig[idx+2]);
           const bk = bmap(x, y) * buildPopS * Math.max(0, Math.min(1, (60 - chB) / 30));
-          if (bk > 0) { gain *= 1 + 0.8 * bk; upRoom += (headroom * 1.3 - upRoom) * bk; loRoom += headroom * 0.3 * bk; }
+          // Brighter side only: darkening the gaps between white beams made a
+          // lattice look heavy and dense.
+          if (bk > 0) { if (gain > 0) gain *= 1 + 0.8 * bk; upRoom += (headroom * 1.3 - upRoom) * bk; }
         }
         const newLum = clamp(Math.max(localMin-loRoom, Math.min(localMax+upRoom, lumC+gain)));
         if (lumC > 1) {
