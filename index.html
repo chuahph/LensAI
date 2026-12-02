@@ -17811,6 +17811,9 @@ function analyzeImage(data) {
   // isBlueSky below demands blue above green, which misses the paler, cyan-
   // leaning skies (and sea) common in real landscape photos.
   let topSkyCount=0;
+  // warmSkyCount: bright orange/peach pixels in the upper frame -- a sunset
+  // or golden-hour sky (see the white-balance sky guard in buildFallback).
+  let warmSkyCount=0;
   const topRows=h*0.4;
   for (let y=0;y<h*0.55;y++) {
     for (let x=0;x<w;x++) {
@@ -17826,6 +17829,7 @@ function analyzeImage(data) {
         if (hue>=175 && hue<250) topSkyCount++;
       }
       if (isBlueSky) blueSkyCount++;
+      if (lum>90 && lum<250 && r-b>30 && r>=g && g>b) warmSkyCount++;
       if (isBlueSky || isCloudLike) {
         skyCount++; skyR+=r; skyG+=g; skyB+=b; skyN++;
       }
@@ -17834,6 +17838,7 @@ function analyzeImage(data) {
   const skyRatio=skyCount/(w*h*0.55);
   const hasSky=skyRatio>0.06;
   const blueSkyRatio=blueSkyCount/(w*h*0.55);
+  const warmSkyRatio=warmSkyCount/(w*h*0.55);
   const topSkyRatio=topSkyCount/Math.max(1, Math.ceil(topRows)*w);
   const skyAvgR=skyN>0?skyR/skyN:0;
   const skyAvgB=skyN>0?skyB/skyN:0;
@@ -18079,7 +18084,7 @@ function analyzeImage(data) {
     hiPct:pctBlown, shPct:pctBlocked,
     isUnderexposed, isOverexposed, isHighContrast,
     isHazy, isNight, isBlurry,
-    hasSky, skyRatio, blueSkyRatio, skyBlueDepth, isWashedSky,
+    hasSky, skyRatio, blueSkyRatio, warmSkyRatio, skyBlueDepth, isWashedSky,
     hasFace, hasBigFace, isWarmCast, isCoolCast, isGreenTint, isMagentaTint,
     rDev, bDev, gDev, tempAxis, tintAxis,
     wbCorrection: isCoolCast?Math.min(20,(-tempAxis)*0.5):isWarmCast?Math.max(-20,(-tempAxis)*0.5):0,
@@ -18206,7 +18211,10 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
   // Smart HDR (hdrPop > 0) asks for a clearly bluer sky: the blue already
   // between the clouds is deepened harder and paler blues are included. It
   // still only scales the blue a pixel already has, so grey cloud stays grey.
-  const hdrN = Math.max(0, Math.min(1, ea.hdrPop || 0));
+  // Strength comes from the look's skyBlue (computeHDRAdj: Smart HDR 1,
+  // Nature/Urban 0.6); adjustments saved before skyBlue existed fall back to
+  // full strength for Smart HDR (the only look with hdrPop).
+  const hdrN = Math.max(0, Math.min(1, ea.skyBlue != null ? ea.skyBlue : (ea.hdrPop > 0 ? 1 : 0)));
   const blueLo = 4 - 2 * hdrN, blueHi = 28 - 10 * hdrN;
   const chunkRows = _chunkRows(w);
   const sm = (e0, e1, x) => { const t = (x - e0) / (e1 - e0); return t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t); };
@@ -18275,9 +18283,18 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
         const k = 1 + wSky * (0.55 + contrastN * 0.25 + hdrN * 0.55);
         const dark = 1 - wSky * (0.10 + hdrN * 0.05) * sm(0.35, 0.8, lum);
         const Yd = Y * dark;
-        nr = Yd + (r - Y) * k * (1 + tb * 0.04);
-        ng = Yd + (g - Y) * k;
-        nb = Yd + (b - Y) * k * (1 - tb * 0.04);
+        // Gamut limit: stop deepening before any channel would clip (red
+        // hitting 0 / blue hitting 255 on a deep sky flattens the gradient
+        // into a solid band and shifts the hue).
+        let kk = k;
+        const dR = (r - Y) * (1 + tb * 0.04), dG = g - Y, dB = (b - Y) * (1 - tb * 0.04);
+        for (const dc of [dR, dG, dB]) {
+          if (dc < -0.5) kk = Math.min(kk, Math.max(1, (Yd - 4) / -dc));
+          else if (dc > 0.5) kk = Math.min(kk, Math.max(1, (251 - Yd) / dc));
+        }
+        nr = Yd + dR * kk;
+        ng = Yd + dG * kk;
+        nb = Yd + dB * kk;
       }
       if (wCloud >= 0.01) {
         // Cloud definition: local detail (vs. a radius-2 neighbourhood) and a
@@ -18292,6 +18309,9 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
           const nbm = (lumaAt(idx - 16) + lumaAt(idx + 16) + lumaAt(idx - w * 16) + lumaAt(idx + w * 16)) / 4;
           const dd = c0 - nbm, ad = Math.abs(dd);
           detail = (ad <= 3 ? 0 : (dd > 0 ? ad - 3 : 3 - ad)) * (0.35 + textureN * 0.8);
+          // A big difference means a dark rooftop / tree is within reach, not
+          // cloud texture: boosting it draws a bright rim along the skyline.
+          detail /= 1 + (ad / 20) * (ad / 20);
         }
         const pivot = 190;
         const con = (Y - pivot) * (0.10 + hdrRecoverN * 0.10);
@@ -19190,7 +19210,11 @@ async function processPixels(src, adj, imgStats, opts) {
         // over-sharpened photos, especially at high slider values.
         const localMin=Math.min(lumC,n1,n2,n3,n4), localMax=Math.max(lumC,n1,n2,n3,n4);
         const headroom=10;
-        const newLum = clamp(Math.max(localMin-headroom, Math.min(localMax+headroom, lumC+gain)));
+        // On a big light/dark step (rooftop or tower against the sky) the
+        // bright side gets almost no overshoot: that overshoot is the thin
+        // white outline traced around buildings. The dark side keeps it.
+        const upRoom = headroom / (1 + Math.max(0, localMax - localMin - 30) / 15);
+        const newLum = clamp(Math.max(localMin-headroom, Math.min(localMax+upRoom, lumC+gain)));
         if (lumC > 1) {
           const sc = newLum/lumC;
           out[idx]  =clamp(orig[idx]  *sc);
@@ -19213,7 +19237,7 @@ async function processPixels(src, adj, imgStats, opts) {
     // gets warmer sky treatment.
     const toneBias = Math.max(-1, Math.min(1, adj.warmth/15));
     if (skyStr > 0.12) await enhanceSky(out, w, h, skyStr, toneBias, {
-      shadows: adj.shadows, contrast: adj.contrast, hdrPop: adj.hdrPop,
+      shadows: adj.shadows, contrast: adj.contrast, hdrPop: adj.hdrPop, skyBlue: adj.skyBlue,
       structure: adj.structure, sharpening: adj.sharpening, highlights: adj.highlights,
     }, rowOffset, trueHeight);
   }
@@ -19520,6 +19544,9 @@ function computeHDRAdj(baseAdj, presetId, stats) {
   // it flatter; it needs the contrast and local detail instead.
   const smartAmt = 0.3 + 0.7 * Math.max(0, Math.min(1, (dr - 2.5) / 3));
   m.hdrTone = Math.round(Math.min(1, Math.max(baseAdj.hdrTone || 0, presetId === "smartHDR" ? smartAmt : hdrBase + need * hdrW)) * 100) / 100;
+  // Bluer, cleaner sky (enhanceSky): full strength for Smart HDR, a lighter
+  // touch for the other outdoor looks flagged skyBoost (Nature, Urban).
+  m.skyBlue = p.skyBoost ? (presetId === "smartHDR" ? 1 : 0.6) : 0;
   if (presetId === "smartHDR") {
     // Smart HDR adapts to the photo's lighting situation (hdrProfile) and is
     // deliberately strong: deep range compression, a detail pop that makes
@@ -23525,6 +23552,20 @@ function buildFallback(stats) {
       const t = (cr + 0.0040 * wbR + cb - 0.0033 * wbR) / 2;
       tintR = Math.abs(t) > 0.01 ? Math.round(Math.max(-0.25, Math.min(0.25, t)) * 1000) / 1000 : 0;
     }
+  }
+  // === SKY GUARD: the sky's own colour is not a cast ===
+  // A big blue sky reads to the cast estimate as cool light, so it warmed the
+  // whole photo (measured: +60, the maximum, on a clear sky over grey
+  // buildings) -- turning white clouds cream and the blue grey. A sunset
+  // (orange horizon under a bluer sky) reads as warm light and was cooled to
+  // khaki. Correction that would push AGAINST the sky's colour is scaled
+  // down the more of the frame that sky covers; a correction in the other
+  // direction, or a photo without such a sky, is untouched.
+  {
+    const blueK = Math.max(0, Math.min(1, ((s.blueSkyRatio || 0) - 0.08) / 0.3));
+    const sunsetK = (s.blueSkyRatio || 0) > 0.04 ? Math.max(0, Math.min(1, ((s.warmSkyRatio || 0) - 0.08) / 0.2)) : 0;
+    if (wbR > 0 && blueK > 0) { const f = 1 - 0.8 * blueK; wbR = Math.round(wbR * f); tintR = Math.round(tintR * f * 1000) / 1000; }
+    if (wbR < 0 && sunsetK > 0) { const f = 1 - 0.85 * sunsetK; wbR = Math.round(wbR * f); tintR = Math.round(tintR * f * 1000) / 1000; }
   }
   // === INDOOR LIGHT: warm lamp / mall / restaurant lighting ===
   // The learned estimate above leans on near-grey pixels, and under a strong
