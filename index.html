@@ -25061,6 +25061,11 @@ return (React.createElement("div",{style:{display:"flex",flexDirection:"column",
 // claude.ai with the prompt prefilled). Paste reply: drops Claude's answer
 // from the clipboard into the caption box.
 function useClaudeApp(setShareText, getFiles) {
+  const openWeb = () => {
+    const prompt = buildClaudeAppPrompt(ctxRef.current);
+    copyTextToClipboard(prompt);
+    window.open("https://claude.ai/new?q=" + encodeURIComponent(prompt), "_blank"); setHint("web");
+  };
   const ctxRef = useRef(null);
   const [hint, setHint] = useState(null);
   const run = (ctx) => { ctxRef.current = ctx; };
@@ -25088,21 +25093,22 @@ function useClaudeApp(setShareText, getFiles) {
       setShareText(t); setHint("pasted");
     } catch (e) { setHint("nopaste"); }
   };
-  const bar = React.createElement(ClaudeAppBar, { hint, onAsk: ask, onPaste: paste });
+  const bar = React.createElement(ClaudeAppBar, { hint, onAsk: ask, onPaste: paste, onWeb: openWeb });
   return { run, reset, bar };
 }
-function ClaudeAppBar({ hint, onAsk, onPaste }) {
+function ClaudeAppBar({ hint, onAsk, onPaste, onWeb }) {
   const btn = (label, onClick, primary) => React.createElement("button", { onClick, style: { height: 40, borderRadius: 12, border: primary ? "none" : "1.5px solid var(--accent)", background: primary ? "var(--accent)" : "var(--surf)", color: primary ? "#fff" : "var(--accent-text)", fontSize: 13, fontWeight: 800, cursor: "pointer", fontFamily: "inherit" } }, label);
   const msg = hint === "pasted" ? "✓ Claude's reply is in the caption box -- check it before posting." :
     hint === "empty" ? "Nothing to paste yet -- in Claude, tap Copy on its reply first." :
     hint === "nopaste" ? "Couldn't read the clipboard -- long-press the caption box below and choose Paste." :
     hint === "web" ? "Opened Claude in the browser with the prompt filled in. Copy its reply, come back, and tap Paste reply." :
-    hint ? "Prompt copied. Pick Claude in the share sheet (if the text doesn't appear, paste it), then copy Claude's reply, come back and tap Paste reply." :
+    hint ? "Prompt copied. In the share sheet pick Claude -- not in the first row? Swipe the app row left and tap More, then find Claude (tap Edit to add it to Favorites so it's first next time). If the text doesn't appear in Claude, paste it. Then copy Claude's reply, come back and tap Paste reply." :
     "Uses your own Claude app & subscription: Claude sees the photo + the place details LensAI found, searches the web, and writes an English + Chinese post.";
   return React.createElement("div", { style: { marginBottom: 10, padding: "10px 12px", borderRadius: 12, border: "1px solid var(--accent)", background: "var(--accent-soft)", display: "flex", flexDirection: "column", gap: 8 } },
     React.createElement("div", { style: { fontSize: 13, fontWeight: 800, color: "var(--text)" } }, "✨ Write with Claude"),
     React.createElement("div", { style: { fontSize: 12, lineHeight: 1.45, color: "var(--text2)" } }, msg),
-    React.createElement("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 } }, btn("Ask Claude", onAsk, true), btn("Paste reply", onPaste, false)));
+    React.createElement("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 } }, btn("Ask Claude", onAsk, true), btn("Paste reply", onPaste, false)),
+    React.createElement("button", { onClick: onWeb, style: { alignSelf: "flex-start", background: "none", border: "none", padding: "2px 0", color: "var(--accent-text)", fontSize: 12, fontWeight: 700, textDecoration: "underline", cursor: "pointer", fontFamily: "inherit" } }, "No Claude in the share list? Open claude.ai instead"));
 }
 
 function ContentAIBar({onToggle}){
