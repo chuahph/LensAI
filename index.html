@@ -18123,6 +18123,32 @@ function _snapshot(out) {
 // to push an iOS Safari tab over its memory ceiling and get it killed.
 // One shared, reused buffer caps that to a single extra allocation.
 let _lumaScratchBuf = null;
+// Edge-density map for "building" detail (Smart HDR / Urban buildPop): mean
+// |Laplacian| of luma over 16x16 blocks aligned to TRUE image rows (rowOffset)
+// so tiled/banded renders read the same blocks, sliced bilinearly. Many edges
+// packed together (a lattice, windows, a facade) score high; smooth sky and a
+// lone roofline against it score low. Returns k(x, y) in 0..1.
+// Blocks are 16 wide x 8 tall: the map reaches at most ~13 rows, which keeps
+// it (plus the passes after it) inside TILE_HALO_ROWS.
+function _buildMap(L, w, h, rowOffset) {
+  const B = 16, BY = 8, ro = rowOffset || 0, b0 = Math.floor(ro / BY);
+  const nbx = Math.ceil(w / B), nby = Math.floor((ro + h - 1) / BY) - b0 + 1;
+  const sum = new Float32Array(nbx * nby), cnt = new Uint16Array(nbx * nby);
+  for (let y = 1; y < h - 1; y++) {
+    const by = Math.floor((y + ro) / BY) - b0, row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const p = row + x, e = Math.abs(4 * L[p] - L[p - 1] - L[p + 1] - L[p - w] - L[p + w]);
+      const bi = by * nbx + ((x / B) | 0); sum[bi] += e; cnt[bi]++;
+    }
+  }
+  const E = new Float32Array(nbx * nby);
+  for (let i = 0; i < E.length; i++) { const v = cnt[i] ? sum[i] / cnt[i] : 0; const t = Math.max(0, Math.min(1, (v - 10) / 22)); E[i] = t * t * (3 - 2 * t); }
+  return (x, y) => {
+    const fx = Math.max(0, Math.min(nbx - 1, (x + 0.5) / B - 0.5)), fy = Math.max(0, Math.min(nby - 1, (y + ro + 0.5) / BY - 0.5 - b0));
+    const x0 = fx | 0, y0 = fy | 0, x1 = Math.min(nbx - 1, x0 + 1), y1 = Math.min(nby - 1, y0 + 1), ax = fx - x0, ay = fy - y0;
+    return (E[y0 * nbx + x0] * (1 - ax) + E[y0 * nbx + x1] * ax) * (1 - ay) + (E[y1 * nbx + x0] * (1 - ax) + E[y1 * nbx + x1] * ax) * ay;
+  };
+}
 function _lumaPlane(orig, w, h) {
   if (!_lumaScratchBuf || _lumaScratchBuf.length !== w * h) _lumaScratchBuf = new Float32Array(w * h);
   for (let p = 0, j = 0; p < _lumaScratchBuf.length; p++, j += 4) {
@@ -19056,6 +19082,10 @@ async function processPixels(src, adj, imgStats, opts) {
   // punch/depth across broader shapes, not edge crispness, so the local
   // average it subtracts against needs to span enough pixels to capture
   // that (radius ~4px / ~9px) instead of just neighbouring pixels.
+  // Building map (see _buildMap), computed once here -- before Structure --
+  // and shared with Sharpening, so neither pass reaches further than this.
+  const buildPop = Math.max(0, Math.min(1, adj.buildPop || 0));
+  const bmapAll = buildPop > 0 ? _buildMap(_lumaPlane(out, w, h), w, h, rowOffset) : null;
   if (adj.structure>0) {
     const structScale = (imgStats && imgStats.contrast>65) ? 0.55 : 1.0;
     const sfBase = (adj.structure/100)*2.0*structScale;
@@ -19065,6 +19095,7 @@ async function processPixels(src, adj, imgStats, opts) {
     // every neighbour reference -- this loop's edge-detection step alone
     // was redoing that sum up to 5x per pixel across overlapping windows.
     const lumaPlane=_lumaPlane(orig, w, h);
+    const bmapS = bmapAll;
     const R1=4, R2=9; // local-contrast radii in pixels
     const o1=R1*4, o2=R2*4;
     const margin=R2+1;
@@ -19101,6 +19132,16 @@ async function processPixels(src, adj, imgStats, opts) {
           const skyK=Math.min(1,(0.85-yfS)/0.4)*Math.min(1,(lumC-130)/30)*(b0>=r0?1:Math.max(0,1-(chS-20)/20));
           sf*=1-0.5*skyK;
         }
+        // Buildings (dense edges, not strongly coloured -- foliage is left
+        // alone): extra clarity, and big steps inside the structure (white
+        // lattice against its dark gaps) keep more of it.
+        let bkS = 0;
+        if (bmapS) {
+          const r0=orig[idx], g0=orig[idx+1], b0=orig[idx+2], chB=Math.max(r0,g0,b0)-Math.min(r0,g0,b0);
+          bkS = bmapS(x, y) * buildPop * Math.max(0, Math.min(1, (60-chB)/30));
+          sf *= 1 + 0.6*bkS;
+        }
+        const stepK = 24 + 30*bkS;
         for (let c=0;c<3;c++) {
           const blur2=(orig[idx-o2+c]+orig[idx+o2+c]+orig[idx-w*o2+c]+orig[idx+w*o2+c]+
                        orig[idx-w*o2-o2+c]+orig[idx-w*o2+o2+c]+orig[idx+w*o2-o2+c]+orig[idx+w*o2+o2+c]+orig[idx+c]*2)/10;
@@ -19112,7 +19153,7 @@ async function processPixels(src, adj, imgStats, opts) {
           // against the sky). Boosting that just draws a light outline along
           // the edge, so the clarity fades out as the step grows.
           const step=Math.max(Math.abs(d2), Math.abs(d1));
-          edge/=1+(step/24)*(step/24);
+          edge/=1+(step/stepK)*(step/stepK);
           // Damp the bright-side overshoot harder than the dark side and cap
           // the absolute edge: the positive overshoot on the light side of an
           // edge is what blooms into a whitish halo/glow. The darkening side
@@ -19178,6 +19219,7 @@ async function processPixels(src, adj, imgStats, opts) {
     // pixel (once inline for lumFine, again below for the halo guard's
     // n1-n4), on top of the usual overlapping-window redundancy.
     const sharpLuma=_lumaPlane(orig, w, h);
+    const buildPopS = buildPop, bmap = bmapAll;
 
     for (let y=2;y<h-2;y++) {
       if (y > 2 && y % chunkRows === 0) await _tick();
@@ -19227,8 +19269,16 @@ async function processPixels(src, adj, imgStats, opts) {
         // On a big light/dark step (rooftop or tower against the sky) the
         // bright side gets almost no overshoot: that overshoot is the thin
         // white outline traced around buildings. The dark side keeps it.
-        const upRoom = headroom / (1 + Math.max(0, localMax - localMin - 30) / 15);
-        const newLum = clamp(Math.max(localMin-headroom, Math.min(localMax+upRoom, lumC+gain)));
+        let upRoom = headroom / (1 + Math.max(0, localMax - localMin - 30) / 15);
+        // Buildings: crisper -- more gain and the bright-side overshoot back
+        // (inside a lattice that overshoot is what makes it read sharp).
+        let loRoom = headroom;
+        if (bmap) {
+          const chB = Math.max(orig[idx],orig[idx+1],orig[idx+2]) - Math.min(orig[idx],orig[idx+1],orig[idx+2]);
+          const bk = bmap(x, y) * buildPopS * Math.max(0, Math.min(1, (60 - chB) / 30));
+          if (bk > 0) { gain *= 1 + 0.8 * bk; upRoom += (headroom * 1.3 - upRoom) * bk; loRoom += headroom * 0.3 * bk; }
+        }
+        const newLum = clamp(Math.max(localMin-loRoom, Math.min(localMax+upRoom, lumC+gain)));
         if (lumC > 1) {
           const sc = newLum/lumC;
           out[idx]  =clamp(orig[idx]  *sc);
@@ -19561,6 +19611,9 @@ function computeHDRAdj(baseAdj, presetId, stats) {
   // Bluer, cleaner sky (enhanceSky): full strength for Smart HDR, a lighter
   // touch for the other outdoor looks flagged skyBoost (Nature, Urban).
   m.skyBlue = p.skyBoost ? (presetId === "smartHDR" ? 1 : 0.6) : 0;
+  // Crisper buildings (dense edge areas: lattice, windows, facades) in the
+  // looks made for them.
+  m.buildPop = presetId === "smartHDR" ? 1 : presetId === "urban" ? 0.7 : 0;
   if (presetId === "smartHDR") {
     // Smart HDR adapts to the photo's lighting situation (hdrProfile) and is
     // deliberately strong: deep range compression, a detail pop that makes
@@ -21372,7 +21425,7 @@ function enhancementAgent(baseAdj, hdrId, stats) {
 // editor's live-edit rendering. Produces the grid thumbnail and the
 // pixels QA re-checks; the full-resolution downloadable photo is a
 // separate, on-demand step (fullRenderAgent below).
-async function renderAgent(data, adj, stats, crop) {
+async function renderAgent(data, adj, stats, crop, opts) {
   const processed = await processPixels(data, adj, stats);
   let outCv = imageDataToCanvas(processed);
   outCv = applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, crop });
@@ -21384,12 +21437,14 @@ async function renderAgent(data, adj, stats, crop) {
   // this same thumb is also the Reanalyze modal's interim preview, shown at
   // width:100% there until the separate full-res fullRenderAgent decode
   // finishes -- 220px stretched that wide looked visibly blurry.
-  const TW = 960;
+  // opts.native: keep the render's own size (the Reanalyze viewer renders
+  // its own larger preview -- scaling that to 960 lost the detail again).
+  const TW = opts && opts.native ? outCv.width : 960;
   const th = Math.max(1, Math.round(TW * outCv.height / outCv.width));
   const thumbCv = document.createElement("canvas");
   thumbCv.width = TW; thumbCv.height = th;
   thumbCv.getContext("2d").drawImage(outCv, 0, 0, TW, th);
-  const thumb = thumbCv.toDataURL("image/jpeg", 0.7);
+  const thumb = thumbCv.toDataURL("image/jpeg", (opts && opts.quality) || 0.7);
   _freeCanvas(thumbCv); _freeCanvas(outCv);
   return { thumb, processed };
 }
@@ -22630,7 +22685,7 @@ function _renderWorkerSource() {
   // scan itself on the main thread and passes precomputedDehazeAtm in below,
   // since a per-tile worker only ever sees a SLICE of the image and can't
   // reproduce the whole-image scan on its own.
-  const named = [_chunkRows, _snapshot, _lumaPlane, dehazeAtmScan, dehazeAtmFromBuckets, dehazePass, enhanceSky, autoLevelsLut, processPixels];
+  const named = [_chunkRows, _snapshot, _lumaPlane, _buildMap, dehazeAtmScan, dehazeAtmFromBuckets, dehazePass, enhanceSky, autoLevelsLut, processPixels];
   const src =
     "let _scratchBuf=null,_lumaScratchBuf=null;\n" +
     "const clamp=" + clamp.toString() + ";\n" +
@@ -22964,8 +23019,15 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
           // Worker hiccup -> render this one on the main thread instead (still
           // correct, just not parallel). src may have been transferred/detached,
           // so rebuild it from the kept fullData when needed.
-          const safeSrc = (src.data.byteLength === 0)
-            ? new ImageData(new Uint8ClampedArray(fullData.data), fullData.width, fullData.height) : src;
+          // With one look per photo, src IS fullData, so both were handed to
+          // the worker and are now empty -- decode the photo again then
+          // (otherwise the fallback itself threw and the whole export failed).
+          let safeSrc = src;
+          if (src.data.byteLength === 0) {
+            safeSrc = fullData.data.byteLength > 0
+              ? new ImageData(new Uint8ClampedArray(fullData.data), fullData.width, fullData.height)
+              : await canvasLock(async () => drawFullResFromBitmap(await decodeAgent(files[fileIndex])));
+          }
           enc = await canvasLock(async () => encodeCanvas(await renderFullCanvas(safeSrc, r.adj, r.stats, r.crop), zipPrefs));
         }
         // encodeCanvas already wrote the EXIF date into JPEGs.
@@ -24001,8 +24063,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.9.1";
-const APP_BUILD = "2026-12-02 21:37";
+const APP_VERSION = "2.10.0";
+const APP_BUILD = "2026-12-02 22:08";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -26003,6 +26065,16 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
     const image = await decodeAgent(file);
     const { previewData, stats: stats0 } = analysisAgent(image);
     const stats = await visionRefineStats(stats0, previewData);
+    // The viewer's own preview: 1600px on the long side (the 1200px batch
+    // preview, stretched to fill a 3x phone screen, looked soft). Stats stay
+    // the 1200px ones -- they're resolution-independent.
+    const VIEW_MAX = 1600;
+    let vw = image.width, vh = image.height;
+    if (vw > VIEW_MAX) { vh = Math.round(vh * VIEW_MAX / vw); vw = VIEW_MAX; }
+    if (vh > VIEW_MAX) { vw = Math.round(vw * VIEW_MAX / vh); vh = VIEW_MAX; }
+    const vcv = _getScratch("A", vw, vh);
+    vcv.getContext("2d").drawImage(image, 0, 0, vw, vh);
+    const viewData = vcv.getContext("2d").getImageData(0, 0, vw, vh);
     // Mirrors drawFullResFromBitmap's sizing, but doesn't close `image`
     // until after this draw -- drawFullResFromBitmap closes it
     // immediately, which would leave nothing for analysisAgent above to
@@ -26016,7 +26088,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
     cv.getContext("2d").drawImage(image, 0, 0, w, h);
     const fullData = cv.getContext("2d").getImageData(0, 0, w, h);
     if (typeof image.close === "function") image.close();
-    const next = { fileIndex, previewData, stats, fullData };
+    const next = { fileIndex, previewData, viewData, stats, fullData };
     editDecodeRef.current = next;
     return next;
   };
@@ -26081,22 +26153,23 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
         // scratch queue -- avoids paying for a decode/render whose result
         // would just be thrown away.
         if (cancelled || gen !== editPreviewGenRef.current) return null;
-        const { previewData, stats } = await ensureEditDecode(r.fileIndex, file);
+        const { previewData: pd0, viewData, stats } = await ensureEditDecode(r.fileIndex, file);
+        const previewData = viewData || pd0, VIEW = { native: true, quality: 0.9 };
         if (cancelled || gen !== editPreviewGenRef.current) return null;
         const hdrId = goalDetectionAgent(presetId, stats);
         const fallback = buildFallback(stats);
         const baseAdj = applyCorrections ? correctionAgent(fallback) : blankAdj();
         const finalAdj = enhancementAgent(baseAdj, hdrId, stats);
-        const { thumb, processed } = await renderAgent(previewData, finalAdj, stats);
+        const { thumb, processed } = await renderAgent(previewData, finalAdj, stats, undefined, VIEW);
         if (cancelled || gen !== editPreviewGenRef.current) return null;
         const qa = qaAgent(analyzeExposureOnly(processed));
         // Same Original/Correction compare the single-photo editor offers,
         // rendered alongside the saved (HDR-enhanced) thumb -- display-only,
         // neither feeds into editPreview/adj so it can never change what
         // saveEdit actually saves.
-        const { thumb: origThumb } = await renderAgent(previewData, blankAdj(), stats);
+        const { thumb: origThumb } = await renderAgent(previewData, blankAdj(), stats, undefined, VIEW);
         if (cancelled || gen !== editPreviewGenRef.current) return null;
-        const { thumb: correctedThumb } = await renderAgent(previewData, baseAdj, stats);
+        const { thumb: correctedThumb } = await renderAgent(previewData, baseAdj, stats, undefined, VIEW);
         if (cancelled || gen !== editPreviewGenRef.current) return null;
         return { thumb, processed, stats, hdrId, finalAdj, fallback, qa, origThumb, correctedThumb, correctedAdj: baseAdj };
       }).then(out=>{
