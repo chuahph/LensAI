@@ -18203,9 +18203,49 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
   const textureN = Math.max(0, ((ea.structure || 0) + (ea.sharpening || 0)) / 200);
   const hdrRecoverN = Math.max(0, -(ea.highlights || 0) / 100);
   const contrastN = Math.max(0, (ea.contrast || 0) / 100);
-  const orig = _snapshot(out);
+  // Smart HDR (hdrPop > 0) asks for a clearly bluer sky: the blue already
+  // between the clouds is deepened harder and paler blues are included. It
+  // still only scales the blue a pixel already has, so grey cloud stays grey.
+  const hdrN = Math.max(0, Math.min(1, ea.hdrPop || 0));
+  const blueLo = 4 - 2 * hdrN, blueHi = 28 - 10 * hdrN;
   const chunkRows = _chunkRows(w);
   const sm = (e0, e1, x) => { const t = (x - e0) / (e1 - e0); return t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t); };
+  if (hdrN > 0) {
+    // Sky clean-up (Smart HDR): the HDR tone stretch makes the sky's JPEG /
+    // sensor noise visible as grain. An edge-preserving smooth -- 3x3 samples
+    // 2px apart, each weighted by how close its brightness is to this
+    // pixel's -- evens that out on sky and cloud pixels only, while cloud
+    // edges and the skyline (big brightness steps) are left alone.
+    const src = _snapshot(out);
+    const L = (o) => src[o] * 0.299 + src[o + 1] * 0.587 + src[o + 2] * 0.114;
+    for (let y = 2; y < h - 2; y++) {
+      if (y > 2 && y % chunkRows === 0) await _tick();
+      const yM = 1 - sm(0.45, 0.85, (rowOff + y) / trueH);
+      if (yM <= 0) continue;
+      for (let x = 2; x < w - 2; x++) {
+        const idx = (y * w + x) * 4;
+        const r = src[idx], g = src[idx + 1], b = src[idx + 2];
+        const mx = r > g ? (r > b ? r : b) : (g > b ? g : b), mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+        const l0 = L(idx), lum = l0 / 255;
+        const mem = Math.max(sm(2, 12, b - r) * sm(0.3, 0.45, lum), sm(0.4, 0.6, lum) * (1 - sm(18, 42, mx - mn))) * yM * hdrN;
+        if (mem < 0.05) continue;
+        let sr = 0, sg = 0, sb = 0, sw = 0, lmin = 255, lmax = 0;
+        for (let dy = -2; dy <= 2; dy += 2) for (let dx = -2; dx <= 2; dx += 2) {
+          const o = idx + (dy * w + dx) * 4, lo = L(o), dl = lo - l0;
+          if (lo < lmin) lmin = lo; if (lo > lmax) lmax = lo;
+          const wt = 1 / (1 + dl * dl / 36); // ~6 levels: noise in, edges out
+          sr += src[o] * wt; sg += src[o + 1] * wt; sb += src[o + 2] * wt; sw += wt;
+        }
+        // Real fine texture (a white concrete facade, stone) spreads wider
+        // than sky noise does: leave those surfaces alone.
+        const k = mem * 0.85 * (1 - sm(10, 22, lmax - lmin));
+        out[idx] = Math.round(r + (sr / sw - r) * k);
+        out[idx + 1] = Math.round(g + (sg / sw - g) * k);
+        out[idx + 2] = Math.round(b + (sb / sw - b) * k);
+      }
+    }
+  }
+  const orig = _snapshot(out);
   const lumaAt = o => orig[o] * 0.299 + orig[o + 1] * 0.587 + orig[o + 2] * 0.114;
   for (let y = 0; y < h; y++) {
     if (y > 0 && y % chunkRows === 0) await _tick();
@@ -18223,7 +18263,7 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
       const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
       const chroma = mx - mn;
       // --- Blue sky weight: blue clearly above red and not below green.
-      const blue = sm(4, 28, b - r) * sm(-12, 4, b - g) * sm(0.16, 0.32, lum) * (1 - sm(0.9, 0.985, lum));
+      const blue = sm(blueLo, blueHi, b - r) * sm(-12, 4, b - g) * sm(0.16, 0.32, lum) * (1 - sm(0.9, 0.985, lum));
       const wSky = blue * yMask * s;
       // --- Cloud weight: bright and low-chroma (white/grey), whatever tint.
       const wCloud = sm(0.5, 0.72, lum) * (1 - sm(18, 42, chroma)) * (1 - blue) * yMask * s;
@@ -18232,8 +18272,8 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
       if (wSky >= 0.01) {
         // Deepen existing blue: scale chroma around luma (proportional, so
         // a faint blue only gets a faint lift) and darken slightly for depth.
-        const k = 1 + wSky * (0.55 + contrastN * 0.25);
-        const dark = 1 - wSky * 0.10 * sm(0.35, 0.8, lum);
+        const k = 1 + wSky * (0.55 + contrastN * 0.25 + hdrN * 0.55);
+        const dark = 1 - wSky * (0.10 + hdrN * 0.05) * sm(0.35, 0.8, lum);
         const Yd = Y * dark;
         nr = Yd + (r - Y) * k * (1 + tb * 0.04);
         ng = Yd + (g - Y) * k;
@@ -18243,11 +18283,15 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
         // Cloud definition: local detail (vs. a radius-2 neighbourhood) and a
         // gentle contrast pivot so cloud bases gain shape. Channel-neutral --
         // no tint is added to the cloud.
+        // Compared against a radius-4 neighbourhood (cloud shapes, not
+        // pixels) and cored: differences of a few levels are sensor/JPEG
+        // noise, and boosting those is what turned clouds grainy and blotchy.
         let detail = 0;
-        if (x > 1 && x < w - 2 && y > 1 && y < h - 2) {
+        if (x > 3 && x < w - 4 && y > 3 && y < h - 4) {
           const c0 = lumaAt(idx);
-          const nbm = (lumaAt(idx - 8) + lumaAt(idx + 8) + lumaAt(idx - w * 8) + lumaAt(idx + w * 8)) / 4;
-          detail = (c0 - nbm) * (0.6 + textureN * 1.4);
+          const nbm = (lumaAt(idx - 16) + lumaAt(idx + 16) + lumaAt(idx - w * 16) + lumaAt(idx + w * 16)) / 4;
+          const dd = c0 - nbm, ad = Math.abs(dd);
+          detail = (ad <= 3 ? 0 : (dd > 0 ? ad - 3 : 3 - ad)) * (0.35 + textureN * 0.8);
         }
         const pivot = 190;
         const con = (Y - pivot) * (0.10 + hdrRecoverN * 0.10);
@@ -18663,6 +18707,16 @@ async function processPixels(src, adj, imgStats, opts) {
             const ng = Math.max(0, Math.min(1, (Math.abs(dt) - 0.06) / 0.14));
             const pf = Math.max(0, Math.min(1, (lp + 7) / 2)) * ng * ng * (3 - 2 * ng);
             let ps = dl * popK * pf;
+            // Sky and cloud get half the pop: there it mostly turns soft
+            // cloud shading into dark mottled patches.
+            if (Y2 > 0.12) {
+              const yf = (y + rowOffset) / trueHeight;
+              if (yf < 0.85) {
+                const mxs = Math.max(lr, lg, lb), cns = (mxs - Math.min(lr, lg, lb)) / Math.max(1e-4, mxs);
+                const skyK = Math.min(1, (0.85 - yf) / 0.4) * Math.min(1, (Y2 - 0.12) / 0.15) * (lb >= lr ? 1 : Math.max(0, 1 - (cns - 0.15) / 0.2));
+                ps *= 1 - 0.5 * skyK;
+              }
+            }
             // Brightening is capped by the headroom this pixel's brightest
             // channel has left: past white, a saturated colour (a yellow
             // facade, a red roof) gets blended toward white and bleaches.
@@ -19003,7 +19057,16 @@ async function processPixels(src, adj, imgStats, opts) {
         // at background luma ~12 to full by ~58 so deep shadows stay clean
         // while midtone clarity is unchanged.
         const shadowTaper=Math.min(1, Math.max(0, (lumB-12)/46));
-        const sf=sfBase*(0.5+edgeMask*0.5)*shadowTaper; // 0.5x on weak edges, 1.0x on strong
+        let sf=sfBase*(0.5+edgeMask*0.5)*shadowTaper; // 0.5x on weak edges, 1.0x on strong
+        // Sky/cloud (bright, neutral or blue, upper frame): half strength --
+        // clarity there reads as grain and blotches, not depth.
+        const yfS=(y+rowOffset)/trueHeight;
+        if (lumC>130 && yfS<0.85) {
+          const r0=orig[idx], g0=orig[idx+1], b0=orig[idx+2];
+          const chS=Math.max(r0,g0,b0)-Math.min(r0,g0,b0);
+          const skyK=Math.min(1,(0.85-yfS)/0.4)*Math.min(1,(lumC-130)/30)*(b0>=r0?1:Math.max(0,1-(chS-20)/20));
+          sf*=1-0.5*skyK;
+        }
         for (let c=0;c<3;c++) {
           const blur2=(orig[idx-o2+c]+orig[idx+o2+c]+orig[idx-w*o2+c]+orig[idx+w*o2+c]+
                        orig[idx-w*o2-o2+c]+orig[idx-w*o2+o2+c]+orig[idx+w*o2-o2+c]+orig[idx+w*o2+o2+c]+orig[idx+c]*2)/10;
@@ -19150,7 +19213,7 @@ async function processPixels(src, adj, imgStats, opts) {
     // gets warmer sky treatment.
     const toneBias = Math.max(-1, Math.min(1, adj.warmth/15));
     if (skyStr > 0.12) await enhanceSky(out, w, h, skyStr, toneBias, {
-      shadows: adj.shadows, contrast: adj.contrast,
+      shadows: adj.shadows, contrast: adj.contrast, hdrPop: adj.hdrPop,
       structure: adj.structure, sharpening: adj.sharpening, highlights: adj.highlights,
     }, rowOffset, trueHeight);
   }
@@ -26404,7 +26467,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
     editIdx!=null&&results[editIdx]&&React.createElement("div",{onClick:closeEdit,style:{position:"fixed",inset:0,background:"rgba(0,0,0,0.7)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:1000,padding:20}},
       React.createElement("div",{onClick:e=>e.stopPropagation(),style:{background:"var(--sheet)",border:"1px solid "+BORD,borderRadius:14,padding:16,maxWidth:380,width:"100%",maxHeight:"85vh",overflowY:"auto",display:"flex",flexDirection:"column",gap:12}},
         React.createElement("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center"}},
-          React.createElement("div",{style:{fontSize:13,fontWeight:800,color:"#fff"}},"Reanalyze: "+(results[editIdx].name||"photo")),
+          React.createElement("div",{style:{fontSize:13,fontWeight:800,color:"var(--text)"}},"Reanalyze: "+(results[editIdx].name||"photo")),
           React.createElement("button",{onClick:closeEdit,style:{width:44,height:44,marginRight:-8,background:"none",border:"none",color:"var(--text2)",fontSize:22,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center"}},"×")
         ),
         React.createElement("div",{style:{display:"flex",justifyContent:"center"}},
@@ -26415,11 +26478,14 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
           React.createElement("img",{src:(editViewMode===null&&editGeoThumb)||(editViewMode==="original"&&editOrigThumb)||(editViewMode==="corrected"&&editCorrectedThumb)||(editPreview||results[editIdx]).thumb,style:{maxWidth:"100%",maxHeight:"50vh",width:"auto",height:"auto",objectFit:"contain",borderRadius:10,display:"block",background:"#000"}}),
           editBusy&&React.createElement("div",{style:{position:"absolute",top:8,right:8,display:"flex",alignItems:"center",gap:5,background:"rgba(0,0,0,0.6)",borderRadius:12,padding:"3px 9px",color:"#fff",fontSize:12,fontWeight:700}},React.createElement(Spin,null),"Updating..."),
           editGeoOn&&editViewMode===null&&React.createElement(TransformOverlay,{crop:editCrop,setCrop:setEditCrop,rotation:editRot,onRotation:setEditRot,perspective:editPersp,onPerspective:setEditPersp,hidden:false}),
-          !editGeoOn&&React.createElement("div",{style:{position:"absolute",bottom:8,left:"50%",transform:"translateX(-50%)",display:"flex",gap:6}},
-            React.createElement("button",{onClick:()=>setEditViewMode(v=>v==="original"?null:"original"),disabled:!editOrigThumb,style:{padding:"6px 12px",borderRadius:14,border:"1px solid "+(editViewMode==="original"?"var(--accent-text)":BORD),background:editViewMode==="original"?"rgba(99,102,241,0.25)":"rgba(6,8,15,0.78)",color:editViewMode==="original"?"#fff":"var(--muted)",fontSize:12,fontWeight:700,cursor:editOrigThumb?"pointer":"not-allowed",fontFamily:"inherit",backdropFilter:"blur(8px)",opacity:editOrigThumb?1:0.5}},"Original"),
-            React.createElement("button",{onClick:()=>setEditViewMode(v=>v==="corrected"?null:"corrected"),disabled:!editCorrectedThumb,style:{padding:"6px 12px",borderRadius:14,border:"1px solid "+(editViewMode==="corrected"?"var(--accent-text)":BORD),background:editViewMode==="corrected"?"rgba(99,102,241,0.25)":"rgba(6,8,15,0.78)",color:editViewMode==="corrected"?"#fff":"var(--muted)",fontSize:12,fontWeight:700,cursor:editCorrectedThumb?"pointer":"not-allowed",fontFamily:"inherit",backdropFilter:"blur(8px)",opacity:editCorrectedThumb?1:0.5}},"Correction"),
-            React.createElement("button",{onClick:()=>setEditViewMode(null),style:{padding:"6px 12px",borderRadius:14,border:"1px solid "+(editViewMode===null?"var(--accent-text)":BORD),background:editViewMode===null?"rgba(99,102,241,0.25)":"rgba(6,8,15,0.78)",color:editViewMode===null?"#fff":"var(--muted)",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit",backdropFilter:"blur(8px)"}},"HDR")
-          ))
+          // Same segmented switch as the single-photo editor: white pill on
+          // the view being shown, light text on a dark glass track, so it
+          // reads in both themes and over any photo.
+          !editGeoOn&&(function(){
+            const seg=(k,label,ok)=>React.createElement("button",{key:label,onClick:()=>setEditViewMode(k),disabled:!ok,"aria-pressed":editViewMode===k,style:{height:32,padding:"0 12px",borderRadius:16,border:"none",background:editViewMode===k?"#fff":"transparent",color:editViewMode===k?"#111827":"#e5e7eb",fontSize:12.5,fontWeight:800,cursor:ok?"pointer":"not-allowed",opacity:ok?1:0.45,fontFamily:"inherit",boxShadow:editViewMode===k?"0 2px 8px rgba(0,0,0,0.3)":"none"}},label);
+            return React.createElement("div",{role:"group","aria-label":"Photo view",style:{position:"absolute",bottom:8,left:"50%",transform:"translateX(-50%)",display:"flex",gap:2,padding:3,borderRadius:19,background:"rgba(10,12,20,0.72)",backdropFilter:"blur(10px)",WebkitBackdropFilter:"blur(10px)",border:"1px solid rgba(255,255,255,0.12)",whiteSpace:"nowrap"}},
+              seg("original","Original",!!editOrigThumb),seg("corrected","Correction",!!editCorrectedThumb),seg(null,"HDR",true));
+          })())
         ),
         // Crop / straighten / perspective controls -- same non-destructive
         // geometry as the single-photo editor, applied per batch photo.
@@ -26455,6 +26521,10 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
           // result), shown in the Original view so each parameter's analysis
           // value is visible -- mirrors the single-photo editor's chips.
           let recAdjs=null; if(isOriginal&&s.scene){ try{ recAdjs=buildFallback(s).adjustments; }catch(e){} }
+          // Chip: tinted with the parameter's colour, but the text itself uses
+          // the theme's text colour -- pale yellow/white labels were
+          // unreadable on the light theme.
+          const chip=(key,color,text,title)=>React.createElement("span",{key,title,style:{display:"inline-flex",alignItems:"center",gap:6,fontSize:12,fontWeight:700,color:"var(--text2)",background:color+"1c",border:"1px solid "+color+"55",borderRadius:8,padding:"3px 8px"}},React.createElement("span",{style:{width:7,height:7,borderRadius:"50%",background:color,flexShrink:0}}),text);
           const recApplied=recAdjs?ADJUSTMENTS.filter(a=>recAdjs[a.id]&&Math.round(recAdjs[a.id].rec)!==0):[];
           return React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:7,background:"var(--sheet)",border:"1px solid "+BORD,borderRadius:10,padding:"10px 12px"}},
             React.createElement("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8}},
@@ -26469,17 +26539,15 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
               ? React.createElement(React.Fragment,null,
                   conds.length
                     ? React.createElement("div",{style:{display:"flex",flexWrap:"wrap",gap:6}},
-                        conds.map(c=>React.createElement("span",{key:c[0],style:{fontSize:12,fontWeight:600,color:c[1],background:c[1]+"18",border:"1px solid "+c[1]+"44",borderRadius:8,padding:"3px 8px"}},c[0])))
+                        conds.map(c=>chip(c[0],c[1],c[0])))
                     : React.createElement("div",{style:{fontSize:12,color:"var(--muted2)"}},"No notable conditions detected -- clean original"),
                   recApplied.length>0&&React.createElement("div",{style:{fontSize:11,fontWeight:800,letterSpacing:"0.1em",textTransform:"uppercase",color:"var(--faint)",marginTop:3}},"Recommended adjustments per parameter"),
                   recApplied.length>0&&React.createElement("div",{style:{display:"flex",flexWrap:"wrap",gap:6}},
-                    recApplied.map(a=>React.createElement("span",{key:a.id,title:recAdjs[a.id].reason,style:{fontSize:12,fontWeight:600,color:a.color,background:a.color+"18",border:"1px solid "+a.color+"44",borderRadius:8,padding:"3px 8px"}},
-                      a.label+" "+(recAdjs[a.id].rec>0?"+":"")+Math.round(recAdjs[a.id].rec))))
+                    recApplied.map(a=>chip(a.id,a.color,a.label+" "+(recAdjs[a.id].rec>0?"+":"")+Math.round(recAdjs[a.id].rec),recAdjs[a.id].reason)))
                 )
               : applied.length
               ? React.createElement("div",{style:{display:"flex",flexWrap:"wrap",gap:6}},
-                  applied.map(a=>React.createElement("span",{key:a.id,style:{fontSize:12,fontWeight:600,color:a.color,background:a.color+"18",border:"1px solid "+a.color+"44",borderRadius:8,padding:"3px 8px"}},
-                    a.label+" "+(adj[a.id]>0?"+":"")+Math.round(adj[a.id])))
+                  applied.map(a=>chip(a.id,a.color,a.label+" "+(adj[a.id]>0?"+":"")+Math.round(adj[a.id])))
                 )
               : React.createElement("div",{style:{fontSize:12,color:"var(--muted2)"}},"No adjustments applied"),
             shown.qaFlags&&shown.qaFlags.length>0&&React.createElement("div",{style:{fontSize:12,color:"#fbbf24"}},"QA flags: "+shown.qaFlags.join(", ")),
