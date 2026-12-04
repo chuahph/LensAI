@@ -24290,6 +24290,10 @@ function App() {
   const origCanvasRef = useRef(null);
   const splitDragRef  = useRef(false);
   const [panel,     setPanel]     = useState(null);  // null|"crop" -- inline tool panel under the photo
+  // Pinch zoom on the photo (off while cropping or split-comparing). Zoom is
+  // kept when switching Original / Correction / HDR, so the same spot can be
+  // compared up close; a new photo resets it.
+  const pz = usePinchZoom(frameRef, compareWrapRef, !!img && panel !== "crop" && !splitOn, img);
   const [presetsOpen,setPresetsOpen]=useState(false);
   const [myPresets, setMyPresets] = useState(loadMyPresets);
   const [presetName,setPresetName]= useState("");
@@ -25345,7 +25349,7 @@ return (React.createElement("div",{role:"main",style:{display:"flex",flexDirecti
             const seg=(k,label)=>React.createElement("button",{key:k,onClick:()=>setViewMode(k===latest?null:k),"aria-pressed":cur===k,style:{height:38,padding:"0 13px",borderRadius:19,border:"none",background:cur===k?"#fff":"transparent",color:cur===k?"#111827":"#e5e7eb",fontSize:12.5,fontWeight:800,cursor:"pointer",fontFamily:"inherit",boxShadow:cur===k?"0 2px 8px rgba(0,0,0,0.3)":"none",transition:"background 0.15s"}},label);
             return React.createElement("div",{role:"group","aria-label":"Photo view",style:{position:"absolute",bottom:12,left:"50%",transform:"translateX(-50%)",display:"flex",gap:2,padding:3,borderRadius:22,background:"rgba(10,12,20,0.72)",backdropFilter:"blur(10px)",WebkitBackdropFilter:"blur(10px)",border:"1px solid rgba(255,255,255,0.12)",zIndex:3,whiteSpace:"nowrap"}},
               seg("original","Original"),seg("analyzed","Correction"),hasEnhanced&&seg("enhanced","HDR"));
-          })(),!img&&(
+          })(),img&&React.createElement(ZoomChip,{zoom:pz.zoom,onReset:pz.reset}),!img&&(
           React.createElement("div",{style:{display:"flex",flexDirection:"column",alignItems:"center",gap:16,animation:"fadeIn 0.4s"}},React.createElement("div",{style:{width:88,height:88,borderRadius:24,border:"1px solid rgba(129,140,248,0.28)",background:"linear-gradient(160deg,rgba(99,102,241,0.16),rgba(139,92,246,0.05))",boxShadow:"0 12px 32px rgba(99,102,241,0.16), inset 0 1px 0 var(--tint)",display:"flex",alignItems:"center",justifyContent:"center"}},React.createElement("div",{style:{width:38,height:30,border:"3px solid var(--accent-text)",borderRadius:6,position:"relative"}},React.createElement("div",{style:{position:"absolute",top:-7,left:"50%",transform:"translateX(-50%)",width:13,height:7,background:"var(--accent-text)",borderRadius:"3px 3px 0 0"}}),React.createElement("div",{style:{position:"absolute",top:"50%",left:"50%",transform:"translate(-50%,-50%)",width:13,height:13,borderRadius:"50%",border:"2px solid var(--accent-text)"}}))),React.createElement("div",{style:{textAlign:"center"}},React.createElement("p",{style:{fontWeight:800,fontSize:17,fontFamily:"'Space Grotesk',system-ui",color:"var(--text)",marginBottom:6}},"Make every photo look its best"),React.createElement("p",{style:{fontSize:13,color:"var(--muted2)",lineHeight:1.55,maxWidth:260,margin:"0 auto"}},"AI analysis, automatic correction and one-tap HDR looks -- all on your device.")),React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:10,width:"min(320px, calc(100vw - 48px))",marginTop:4}},
             React.createElement("button",{onClick:e=>{e.stopPropagation();fileRef.current&&fileRef.current.click();},style:{display:"flex",alignItems:"center",justifyContent:"center",gap:10,height:54,borderRadius:16,border:"none",background:"linear-gradient(135deg,#5154e3,#7c3aed)",boxShadow:"0 10px 26px rgba(99,102,241,0.38)",color:"#fff",fontSize:16,fontWeight:800,cursor:"pointer",fontFamily:"inherit"}},React.createElement(Icon,{name:"image",size:20}),"Load Photo"),
             React.createElement("button",{onClick:e=>{e.stopPropagation();setBatchOpen(true);},style:{display:"flex",alignItems:"center",justifyContent:"center",gap:10,height:54,borderRadius:16,border:"1.5px solid var(--bord)",background:"var(--surf)",color:"var(--text)",fontSize:16,fontWeight:800,cursor:"pointer",fontFamily:"inherit",boxShadow:"0 2px 8px rgba(0,0,0,0.06)"}},React.createElement(Icon,{name:"layers",size:20}),"Batch Photos",React.createElement("span",{style:{fontSize:11,fontWeight:700,color:"var(--muted2)",marginLeft:2}},"up to "+BATCH_PHOTO_LIMIT)),
@@ -25518,6 +25522,121 @@ function ContentAIBar({onToggle}){
 // Quality score as a ring gauge: the arc fills to the score and is coloured
 // by grade (green 80+, amber 60+, red below) -- readable at a glance, and the
 // number stays in the middle for exact reading. Labelled for screen readers.
+// Two-finger pinch zoom + pan for a photo view (the page itself can't zoom:
+// the viewport is locked so gestures belong to the photo). `containerRef`
+// receives the gestures and clips; `targetRef` is the element that scales.
+//  - pinch: zoom 1x-6x around the fingers' midpoint
+//  - one finger while zoomed: pan (at 1x single touches pass straight through,
+//    so split-compare drags, taps and scrolling are unaffected)
+//  - double-tap: zoom to 2.5x there, or back to fit
+//  - trackpad pinch / ctrl+wheel on desktop
+// Pan is clamped so the photo always covers its own frame. `enabled` false
+// (crop tool open, split compare) resets and ignores gestures; any change of
+// `resetKey` (new photo, other view) resets to fit. Returns {zoom, reset}.
+function usePinchZoom(containerRef, targetRef, enabled, resetKey) {
+  const st = useRef({ s: 1, tx: 0, ty: 0 });
+  const [zoom, setZoom] = useState(1);
+  const apply = () => {
+    const t = targetRef.current; if (!t) return;
+    const z = st.current;
+    t.style.transformOrigin = "0 0";
+    t.style.transform = z.s === 1 ? "" : "translate(" + z.tx + "px," + z.ty + "px) scale(" + z.s + ")";
+    t.style.willChange = z.s === 1 ? "" : "transform";
+  };
+  const reset = useCallback(() => { st.current = { s: 1, tx: 0, ty: 0 }; apply(); setZoom(1); }, []);
+  useEffect(() => { reset(); }, [resetKey, enabled]);
+  useEffect(() => {
+    const c = containerRef.current;
+    if (!c || !enabled) return;
+    const base = () => { // the target's un-transformed box, in client coords
+      const t = targetRef.current, r = t.getBoundingClientRect(), z = st.current;
+      return { x: r.left - z.tx, y: r.top - z.ty, w: r.width / z.s, h: r.height / z.s };
+    };
+    const clampSet = (s, tx, ty, b) => {
+      s = Math.max(1, Math.min(6, s));
+      tx = Math.min(0, Math.max(b.w * (1 - s), tx)); ty = Math.min(0, Math.max(b.h * (1 - s), ty));
+      st.current = { s, tx, ty }; apply();
+    };
+    const zoomAt = (s, cx, cy, b, from) => { // keep the content point under (cx,cy) fixed
+      const f = from || st.current;
+      const px = (cx - b.x - f.tx) / f.s, py = (cy - b.y - f.ty) / f.s;
+      clampSet(s, cx - b.x - s * px, cy - b.y - s * py, b);
+    };
+    let g = null, lastTap = 0, lastTapX = 0, lastTapY = 0, moved = false;
+    const settle = () => { if (st.current.s < 1.03) { st.current = { s: 1, tx: 0, ty: 0 }; apply(); } setZoom(Math.round(st.current.s * 10) / 10); };
+    const onStart = (e) => {
+      // Taps on controls over the photo (view switch, zoom chip) stay buttons.
+      if (e.touches.length === 1 && e.target && e.target.closest && e.target.closest("button,[role=button],input")) { g = null; return; }
+      if (e.touches.length === 2) {
+        const [a, b2] = e.touches, b = base();
+        g = { type: "pinch", d0: Math.hypot(a.clientX - b2.clientX, a.clientY - b2.clientY) || 1, mx: (a.clientX + b2.clientX) / 2, my: (a.clientY + b2.clientY) / 2, from: { ...st.current }, b };
+        e.preventDefault();
+      } else if (e.touches.length === 1) {
+        const t = e.touches[0]; moved = false;
+        g = st.current.s > 1 ? { type: "pan", x: t.clientX, y: t.clientY, from: { ...st.current }, b: base() } : null;
+        if (g) e.preventDefault();
+      }
+    };
+    const onMove = (e) => {
+      if (!g) return;
+      if (g.type === "pinch" && e.touches.length === 2) {
+        const [a, b2] = e.touches;
+        const d = Math.hypot(a.clientX - b2.clientX, a.clientY - b2.clientY);
+        const mx = (a.clientX + b2.clientX) / 2, my = (a.clientY + b2.clientY) / 2;
+        // zoom about the start midpoint, then follow the midpoint's travel (2-finger pan)
+        const s = Math.max(1, Math.min(6, g.from.s * d / g.d0));
+        const px = (g.mx - g.b.x - g.from.tx) / g.from.s, py = (g.my - g.b.y - g.from.ty) / g.from.s;
+        clampSet(s, mx - g.b.x - s * px, my - g.b.y - s * py, g.b);
+        moved = true; e.preventDefault();
+      } else if (g.type === "pan" && e.touches.length === 1) {
+        const t = e.touches[0];
+        clampSet(g.from.s, g.from.tx + t.clientX - g.x, g.from.ty + t.clientY - g.y, g.b);
+        if (Math.abs(t.clientX - g.x) + Math.abs(t.clientY - g.y) > 6) moved = true;
+        e.preventDefault();
+      }
+    };
+    const onEnd = (e) => {
+      if (e.touches.length === 0) {
+        const ch = e.changedTouches && e.changedTouches[0];
+        if (ch && !moved && (!g || g.type !== "pinch")) {
+          const now = Date.now();
+          if (now - lastTap < 320 && Math.abs(ch.clientX - lastTapX) < 30 && Math.abs(ch.clientY - lastTapY) < 30) {
+            if (st.current.s > 1) { st.current = { s: 1, tx: 0, ty: 0 }; apply(); } else zoomAt(2.5, ch.clientX, ch.clientY, base());
+            lastTap = 0; e.preventDefault();
+          } else { lastTap = now; lastTapX = ch.clientX; lastTapY = ch.clientY; }
+        }
+        g = null; settle();
+      } else if (e.touches.length === 1 && g && g.type === "pinch") {
+        const t = e.touches[0]; g = { type: "pan", x: t.clientX, y: t.clientY, from: { ...st.current }, b: base() };
+      }
+    };
+    const onWheel = (e) => {
+      if (!e.ctrlKey) return; // trackpad pinch arrives as ctrl+wheel
+      e.preventDefault();
+      zoomAt(st.current.s * Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY, base()); settle();
+    };
+    const noGesture = (e) => e.preventDefault(); // iOS Safari's own pinch events
+    c.addEventListener("touchstart", onStart, { passive: false });
+    c.addEventListener("touchmove", onMove, { passive: false });
+    c.addEventListener("touchend", onEnd, { passive: false });
+    c.addEventListener("touchcancel", onEnd, { passive: false });
+    c.addEventListener("wheel", onWheel, { passive: false });
+    c.addEventListener("gesturestart", noGesture, { passive: false });
+    return () => {
+      c.removeEventListener("touchstart", onStart); c.removeEventListener("touchmove", onMove);
+      c.removeEventListener("touchend", onEnd); c.removeEventListener("touchcancel", onEnd);
+      c.removeEventListener("wheel", onWheel); c.removeEventListener("gesturestart", noGesture);
+    };
+  }, [enabled, resetKey]);
+  return { zoom, reset };
+}
+// Small "2.5x -- tap to fit" chip shown while a photo is zoomed.
+function ZoomChip({ zoom, onReset }) {
+  if (!(zoom > 1)) return null;
+  return React.createElement("button", { onClick: (e) => { e.stopPropagation(); onReset(); }, "aria-label": "Zoomed " + zoom + " times. Reset zoom",
+    style: { position: "absolute", top: 10, right: 10, zIndex: 4, height: 32, padding: "0 12px", borderRadius: 16, border: "1px solid rgba(255,255,255,0.18)", background: "rgba(10,12,20,0.78)", backdropFilter: "blur(8px)", WebkitBackdropFilter: "blur(8px)", color: "#fff", fontSize: 12.5, fontWeight: 800, cursor: "pointer", fontFamily: "inherit" } },
+    zoom.toFixed(1) + "×  ·  Fit");
+}
 function ScoreRing({value,size=60,stroke=6,caption}){
   const v=Math.max(0,Math.min(100,Math.round(value||0)));
   const col=v>=80?"#22c55e":v>=60?"#f59e0b":"#ef4444";
@@ -25695,6 +25814,8 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   const [exportError,setExportError]=useState(null);
   const [showLegend,setShowLegend]=useState(false);
   const [editIdx,setEditIdx]=useState(null);
+  // Pinch zoom on the Reanalyze viewer's photo (off while framing).
+  const viewWrapRef=useRef(null), viewImgRef=useRef(null);
   const [editPreset,setEditPreset]=useState(null);
   const [editCorrections,setEditCorrections]=useState(true);
   const [editPreview,setEditPreview]=useState(null);
@@ -25705,6 +25826,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   // editGeoThumb is the rotation+perspective-baked preview (crop is shown via
   // the overlay mask and only baked at save/export).
   const [editGeoOn,setEditGeoOn]=useState(false);
+  const viewZoom=usePinchZoom(viewWrapRef, viewImgRef, editIdx!=null && !editGeoOn, editIdx);
   const [editCrop,setEditCrop]=useState({x:0,y:0,w:1,h:1});
   const [editRot,setEditRot]=useState(0);
   const [editPersp,setEditPersp]=useState(0);
@@ -26840,8 +26962,9 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
           // Container shrinks to the displayed image so the crop/straighten
           // overlay maps 1:1 to the photo (objectFit letterboxing would
           // otherwise misalign the crop box).
-          React.createElement("div",{style:{position:"relative",display:"inline-block",maxWidth:"100%"}},
-          React.createElement("img",{alt:(editViewMode==="original"?"Original":editViewMode==="corrected"?"Corrected":"Enhanced")+" preview of "+((results[editIdx]&&results[editIdx].name)||"photo"),src:(editViewMode===null&&editGeoThumb)||(editViewMode==="original"&&editOrigThumb)||(editViewMode==="corrected"&&editCorrectedThumb)||(editPreview||results[editIdx]).thumb,style:{maxWidth:"100%",maxHeight:"50vh",width:"auto",height:"auto",objectFit:"contain",borderRadius:10,display:"block",background:"#000"}}),
+          React.createElement("div",{ref:viewWrapRef,style:{position:"relative",display:"inline-block",maxWidth:"100%",overflow:"hidden",borderRadius:10}},
+          React.createElement(ZoomChip,{zoom:viewZoom.zoom,onReset:viewZoom.reset}),
+          React.createElement("img",{ref:viewImgRef,alt:(editViewMode==="original"?"Original":editViewMode==="corrected"?"Corrected":"Enhanced")+" preview of "+((results[editIdx]&&results[editIdx].name)||"photo"),src:(editViewMode===null&&editGeoThumb)||(editViewMode==="original"&&editOrigThumb)||(editViewMode==="corrected"&&editCorrectedThumb)||(editPreview||results[editIdx]).thumb,style:{maxWidth:"100%",maxHeight:"50vh",width:"auto",height:"auto",objectFit:"contain",borderRadius:10,display:"block",background:"#000"}}),
           editBusy&&React.createElement("div",{style:{position:"absolute",top:8,right:8,display:"flex",alignItems:"center",gap:5,background:"rgba(0,0,0,0.6)",borderRadius:12,padding:"3px 9px",color:"#fff",fontSize:12,fontWeight:700}},React.createElement(Spin,null),"Updating..."),
           editGeoOn&&editViewMode===null&&React.createElement(TransformOverlay,{crop:editCrop,setCrop:setEditCrop,rotation:editRot,onRotation:setEditRot,perspective:editPersp,onPerspective:setEditPersp,hidden:false}),
           // Same segmented switch as the single-photo editor: white pill on
