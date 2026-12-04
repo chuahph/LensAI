@@ -24000,6 +24000,7 @@ function applyTheme(t) {
 // to black (--ink-k). Use for text only -- borders and tints keep the colour.
 const ink = (c) => "color-mix(in srgb, " + c + " var(--ink-k, 100%), #000)";
 const ICON_PATHS = {
+  check: ["M5 12.5l4.5 4.5L19 7"],
   wand: ["M15 4V2", "M15 16v-2", "M8 9h2", "M20 9h2", "M17.8 11.8L19 13", "M17.8 6.2L19 5", "M3 21l9-9", "M12.2 6.2L11 5"],
   sun: ["M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8z", "M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"],
   moon: ["M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"],
@@ -24229,8 +24230,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.13.0";
-const APP_BUILD = "2026-12-04 13:37";
+const APP_VERSION = "2.13.1";
+const APP_BUILD = "2026-12-04 20:43";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -26967,19 +26968,19 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
           React.createElement("img",{ref:viewImgRef,alt:(editViewMode==="original"?"Original":editViewMode==="corrected"?"Corrected":"Enhanced")+" preview of "+((results[editIdx]&&results[editIdx].name)||"photo"),src:(editViewMode===null&&editGeoThumb)||(editViewMode==="original"&&editOrigThumb)||(editViewMode==="corrected"&&editCorrectedThumb)||(editPreview||results[editIdx]).thumb,style:{maxWidth:"100%",maxHeight:"50vh",width:"auto",height:"auto",objectFit:"contain",borderRadius:10,display:"block",background:"#000"}}),
           editBusy&&React.createElement("div",{style:{position:"absolute",top:8,right:8,display:"flex",alignItems:"center",gap:5,background:"rgba(0,0,0,0.6)",borderRadius:12,padding:"3px 9px",color:"#fff",fontSize:12,fontWeight:700}},React.createElement(Spin,null),"Updating..."),
           editGeoOn&&editViewMode===null&&React.createElement(TransformOverlay,{crop:editCrop,setCrop:setEditCrop,rotation:editRot,onRotation:setEditRot,perspective:editPersp,onPerspective:setEditPersp,hidden:false}),
-          // Same segmented switch as the single-photo editor: white pill on
-          // the view being shown, light text on a dark glass track, so it
-          // reads in both themes and over any photo.
-          !editGeoOn&&(function(){
-            const seg=(k,label,ok)=>React.createElement("button",{key:label,onClick:()=>setEditViewMode(k),disabled:!ok,"aria-pressed":editViewMode===k,style:{height:38,padding:"0 13px",borderRadius:19,border:"none",background:editViewMode===k?"#fff":"transparent",color:editViewMode===k?"#111827":"#e5e7eb",fontSize:12.5,fontWeight:800,cursor:ok?"pointer":"not-allowed",opacity:ok?1:0.45,fontFamily:"inherit",boxShadow:editViewMode===k?"0 2px 8px rgba(0,0,0,0.3)":"none"}},label);
-            return React.createElement("div",{role:"group","aria-label":"Photo view",style:{position:"absolute",bottom:8,left:"50%",transform:"translateX(-50%)",display:"flex",gap:2,padding:3,borderRadius:22,background:"rgba(10,12,20,0.72)",backdropFilter:"blur(10px)",WebkitBackdropFilter:"blur(10px)",border:"1px solid rgba(255,255,255,0.12)",whiteSpace:"nowrap"}},
-              seg("original","Original",!!editOrigThumb),seg("corrected","Correction",!!editCorrectedThumb),seg(null,"HDR",true));
-          })())
+          )
         ),
         // Crop / straighten / perspective controls -- same non-destructive
         // geometry as the single-photo editor, applied per batch photo.
-        React.createElement("div",{style:{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}},
-          React.createElement("button",{onClick:()=>{ setEditViewMode(null); setEditGeoOn(v=>!v); },style:{minHeight:40,padding:"7px 14px",borderRadius:12,border:"1px solid "+(editGeoOn?"var(--accent-text)":BORD),background:editGeoOn?"rgba(99,102,241,0.2)":"var(--tint)",color:editGeoOn?"var(--text2)":"var(--text2)",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},editGeoOn?"Done framing":"Crop & Straighten"),
+        React.createElement("div",{style:{display:"flex",gap:8,alignItems:"center",flexWrap:editGeoOn?"wrap":"nowrap"}},
+          React.createElement("button",{onClick:()=>{ setEditViewMode(null); setEditGeoOn(v=>!v); },"aria-label":editGeoOn?"Done framing":"Crop & Straighten",title:"Crop & Straighten",style:{display:"flex",alignItems:"center",justifyContent:"center",gap:6,minHeight:40,minWidth:40,padding:"0 11px",borderRadius:12,border:"1px solid "+(editGeoOn?"var(--accent-text)":BORD),background:editGeoOn?"rgba(99,102,241,0.2)":"var(--tint)",color:"var(--text2)",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit",flexShrink:0}},React.createElement(Icon,{name:editGeoOn?"check":"crop",size:16}),React.createElement("span",{className:editGeoOn?undefined:"lx-hide-xs"},editGeoOn?"Done":"Crop")),
+          // View switch: below the photo, beside Crop (on the photo it hid the
+          // subject). Theme-coloured track, accent pill on the view shown.
+          !editGeoOn&&(function(){
+            const seg=(k,label,ok)=>React.createElement("button",{key:label,onClick:()=>setEditViewMode(k),disabled:!ok,"aria-pressed":editViewMode===k,style:{height:34,padding:"0 10px",borderRadius:10,border:"none",background:editViewMode===k?"var(--accent)":"transparent",color:editViewMode===k?"#fff":"var(--text2)",fontSize:12.5,fontWeight:800,cursor:ok?"pointer":"not-allowed",opacity:ok?1:0.45,fontFamily:"inherit",whiteSpace:"nowrap"}},label);
+            return React.createElement("div",{role:"group","aria-label":"Photo view",style:{display:"flex",gap:2,padding:3,borderRadius:13,background:"var(--tint)",border:"1px solid "+BORD,marginLeft:"auto"}},
+              seg("original","Original",!!editOrigThumb),seg("corrected","Correction",!!editCorrectedThumb),seg(null,"HDR",true));
+          })(),
           editGeoOn&&React.createElement("button",{onClick:resetFraming,style:{padding:"7px 12px",borderRadius:10,border:"1px solid "+BORD,background:"transparent",color:"var(--muted)",fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}},"Reset"),
           editGeoOn&&React.createElement("span",{style:{fontSize:12,color:"var(--muted2)"}},"Drag box to crop · ⟲ rotate · ▱ perspective")
         ),
