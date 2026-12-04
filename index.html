@@ -17939,6 +17939,11 @@ function analyzeImage(data) {
   // warmSkyCount: bright orange/peach pixels in the upper frame -- a sunset
   // or golden-hour sky (see the white-balance sky guard in buildFallback).
   let warmSkyCount=0;
+  // Screen-vs-sky evidence (an LED wall / projection behind a stage reads as
+  // "blue sky" by colour alone): bright specks (stars, sparkles) sitting
+  // inside smooth blue areas -- real skies have almost none.
+  let screenSpecks=0, screenRing=0;
+  const ring=12*w; // 3px away, in bytes per row step: 3*4*w
   const topRows=h*0.4;
   for (let y=0;y<h*0.55;y++) {
     for (let x=0;x<w;x++) {
@@ -17955,14 +17960,30 @@ function analyzeImage(data) {
       }
       if (isBlueSky) blueSkyCount++;
       if (lum>90 && lum<250 && r-b>30 && r>=g && g>b) warmSkyCount++;
+      if (((x|y)&1)===0 && x>3 && x<w-3 && y>3) {
+        let rl=0, mn=255, mx=0, allB=true;
+        for (const q of [-12, 12, -ring, ring]) {
+          const R=d[i+q], G=d[i+q+1], B=d[i+q+2], v=R*0.299+G*0.587+B*0.114;
+          rl+=v; if (v<mn) mn=v; if (v>mx) mx=v;
+          if (!(B>R*1.10 && B>=G && B-Math.max(R,G)>10)) { allB=false; break; }
+        }
+        if (allB) { rl/=4; if (mx-mn<22 && rl>30 && rl<220) { screenRing++; if (lum>rl+28) screenSpecks++; } }
+      }
       if (isBlueSky || isCloudLike) {
         skyCount++; skyR+=r; skyG+=g; skyB+=b; skyN++;
       }
     }
   }
-  const skyRatio=skyCount/(w*h*0.55);
+  // Screen, not sky: many specks inside smooth blue (scaled to a 1200px frame,
+  // the size analysis normally runs at).
+  const spk=screenSpecks*4*(1440000/Math.max(1,w*h));
+  const blueRaw=blueSkyCount/(w*h*0.55);
+  // (A "dark top edge" rule was tried too and dropped: looking up at sky
+  // from under a roof or overhang looks exactly like a venue ceiling.)
+  const isScreenSky = blueRaw>0.1 && spk>=500 && screenRing>0 && screenSpecks/screenRing>=0.004;
+  const skyRatio=isScreenSky?0:skyCount/(w*h*0.55);
   const hasSky=skyRatio>0.06;
-  const blueSkyRatio=blueSkyCount/(w*h*0.55);
+  const blueSkyRatio=isScreenSky?0:blueRaw;
   const warmSkyRatio=warmSkyCount/(w*h*0.55);
   const topSkyRatio=topSkyCount/Math.max(1, Math.ceil(topRows)*w);
   const skyAvgR=skyN>0?skyR/skyN:0;
@@ -18132,6 +18153,9 @@ function analyzeImage(data) {
     let best=-Infinity;
     for (const k of ['food','nature','urban','portrait','people']) if (sceneScore[k]>best) { best=sceneScore[k]; scene=k; }
   }
+  // A stage / LED-screen photo isn't food or landscape: performers if any are
+  // found, otherwise an urban/indoor event scene.
+  if (isScreenSky && (scene==='food' || scene==='nature')) scene = hasFace ? 'people' : 'urban';
 
   // White balance is corrected only through the whiteBalance adjustment that
   // buildFallback recommends from castEff. A second, hidden auto-WB used to
@@ -18210,6 +18234,9 @@ function analyzeImage(data) {
     isUnderexposed, isOverexposed, isHighContrast,
     isHazy, isNight, isBlurry,
     hasSky, skyRatio, blueSkyRatio, warmSkyRatio, skyBlueDepth, isWashedSky,
+    // A bright emissive display (LED wall, projection) fills the frame's upper
+    // part: stage / event / screen photo. See computeHDRAdj & buildFallback.
+    isStage: isScreenSky,
     // Sensor/JPEG noise level (Immerkaer's estimator over smooth pixels only,
     // so real edges aren't counted), in 8-bit levels. Grain otherwise reads
     // as "sharpness" and a noisy photo out-scored the same photo clean.
@@ -19444,7 +19471,7 @@ async function processPixels(src, adj, imgStats, opts) {
     // (urban/steel) get cooler sky treatment; positive warmth (nature/golden)
     // gets warmer sky treatment.
     const toneBias = Math.max(-1, Math.min(1, adj.warmth/15));
-    if (skyStr > 0.12) await enhanceSky(out, w, h, skyStr, toneBias, {
+    if (skyStr > 0.12 && !adj.skyOff) await enhanceSky(out, w, h, skyStr, toneBias, {
       shadows: adj.shadows, contrast: adj.contrast, hdrPop: adj.hdrPop, skyBlue: adj.skyBlue,
       structure: adj.structure, sharpening: adj.sharpening, highlights: adj.highlights,
     }, rowOffset, trueHeight);
@@ -19817,6 +19844,23 @@ function computeHDRAdj(baseAdj, presetId, stats) {
     m.saturation = Math.min(m.saturation, Math.max(baseAdj.saturation || 0, 18));
     m.dehaze = Math.min(m.dehaze, 10);
     m.highlights = Math.max(m.highlights, -35);
+  }
+  // Stage / LED-screen photo: the venue is meant to be dark and the screen is
+  // a light source. Don't brighten or saturate the whole frame (that is the
+  // "over glaring" look); pull the bright screen down, lift the performers
+  // from the shadows, and keep clarity low so the screen's LED dots and stars
+  // don't turn to noise. No sky treatment.
+  if (s.isStage) {
+    m.skyBlue = 0; m.skyOff = 1;
+    m.brightness = Math.min(m.brightness || 0, (baseAdj.brightness || 0) + 4);
+    m.saturation = Math.min(m.saturation || 0, (baseAdj.saturation || 0) + 8);
+    m.highlights = Math.min(m.highlights || 0, -30);
+    m.shadows = Math.max(m.shadows || 0, 22);
+    m.structure = Math.min(m.structure || 0, 12);
+    m.ambiance = Math.min(m.ambiance || 0, 6);
+    m.buildPop = 0;
+    if (m.hdrPop) m.hdrPop = Math.min(m.hdrPop, 0.35);
+    m.hdrTone = Math.max(m.hdrTone || 0, 0.7);
   }
   return m;
 }
@@ -23631,6 +23675,9 @@ function scoreHDRPresets(stats) {
 //   highlights), otherwise Nature/Urban, or Golden Hr for warm low sun.
 function chooseLook(stats) {
   const s = stats || {};
+  // Stage / LED screen: Smart HDR (tuned for stages in computeHDRAdj) is the
+  // look that can dim the glaring screen and lift the performers locally.
+  if (s.isStage) return "smartHDR";
   const dr = s.toneDR || 0;
   // A dark frame is Night unless the vision model found a person filling a
   // good part of it (a low-key portrait against a dark backdrop): that is a
@@ -23726,6 +23773,10 @@ function buildFallback(stats) {
   let sR = s.avgSat<20 ? 46 : s.avgSat<35 ? 40 : s.avgSat<50 ? 30 : s.avgSat<62 ? 16 : -Math.min(15, Math.round((s.avgSat-58)*0.5));
   if (s.isNight && sR>0) sR=Math.round(sR*0.5);
   if (s.hasFace && sR>24) sR=24; // people in frame: skin and nearby warm colours go garish first
+  // Stage / LED-screen photo: the screen is a light source already at full
+  // colour -- more contrast blew it out (7.5% clipped) and more saturation
+  // made it glare. Keep both light.
+  if (s.isStage) { cR=Math.min(cR,8); sR=Math.min(sR,10); }
 
   // === HIGHLIGHTS: recover only real clipping ===
   let hiR=0;
@@ -23790,6 +23841,10 @@ function buildFallback(stats) {
   // === STRAIGHTEN / PERSPECTIVE: from the photo's own straight lines ===
   // (estimateGeometry). Skipped when a face fills the frame -- a tilted
   // portrait is usually deliberate, and faces have no straight lines to go by.
+  // Stage / LED screen: the screen's own colour dominates the cast estimate
+  // (it is a light source, not a lit surface), so only a little of it is
+  // applied -- the full shift pushed the screen's blue past clipping.
+  if (s.isStage) { wbR = Math.round(wbR * 0.3); tintR = Math.round(tintR * 0.3 * 1000) / 1000; }
   const geoOk = !s.hasBigFace;
   const geoRR = geoOk ? (s.geoRotation || 0) : 0;
   const geoPR = geoOk ? (s.geoPerspective || 0) : 0;
@@ -23849,7 +23904,7 @@ function buildFallback(stats) {
 
   // === AMBIANCE / STRUCTURE: none unless the photo is hazy or soft ===
   const ambR = 0;
-  const strR = s.isBlurry ? 12 : s.isNight ? 8 : 24; // light clarity
+  const strR = s.isStage ? 8 : s.isBlurry ? 12 : s.isNight ? 8 : 24; // light clarity (stage: the screen's stars/LED dots turn to noise)
 
   // === COLOR TONE / FADE: creative grades, left to Enhance ===
   const ctR=0, ctReason="Natural colour kept";
@@ -23926,6 +23981,8 @@ function buildFallback(stats) {
       // here so it flows into the applied adjustments with everything else.
       // Not a slider: light local tone mapping on high-contrast scenes.
       hdrTone:      {rec:hdrToneR, sev:"low", reason:"Balance bright and dark areas"},
+      // Not a slider: no sky treatment (the blue is a screen, not sky).
+      skyOff:       {rec:s.isStage?1:0, sev:"low", reason:s.isStage?"Screen, not sky":"--"},
       autoTone:     {rec:atR,  sev:atR>=1?"med":"low", reason:atR?"Restore tonal range":"Range OK"},
       // Not a slider: green(-)/magenta(+) correction, ln of the green gain.
       // Not a slider: marks that the White Balance above removes indoor lamp
@@ -24230,8 +24287,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.13.1";
-const APP_BUILD = "2026-12-04 20:43";
+const APP_VERSION = "2.14.0";
+const APP_BUILD = "2026-12-04 20:55";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
