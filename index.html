@@ -19855,12 +19855,15 @@ function computeHDRAdj(baseAdj, presetId, stats) {
     m.brightness = Math.min(m.brightness || 0, (baseAdj.brightness || 0) + 4);
     m.saturation = Math.min(m.saturation || 0, (baseAdj.saturation || 0) + 8);
     m.highlights = Math.min(m.highlights || 0, -30);
-    m.shadows = Math.max(m.shadows || 0, 22);
+    // Performers in dark costumes under stage light: a firm local lift
+    // (measured: faces/arms lifted, black costumes stay black; stronger
+    // turned the costumes grey and flat).
+    m.shadows = Math.max(m.shadows || 0, 40);
     m.structure = Math.min(m.structure || 0, 12);
     m.ambiance = Math.min(m.ambiance || 0, 6);
     m.buildPop = 0;
     if (m.hdrPop) m.hdrPop = Math.min(m.hdrPop, 0.35);
-    m.hdrTone = Math.max(m.hdrTone || 0, 0.7);
+    m.hdrTone = Math.max(m.hdrTone || 0, 0.9);
   }
   return m;
 }
