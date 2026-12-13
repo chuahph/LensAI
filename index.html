@@ -22592,7 +22592,7 @@ async function analyzeFileForBatch(file, onStage) {
 }
 
 async function batchProcessFile(file, goalId, onStage, opts, analyzed) {
-  const { skipFlagged, applyCorrections = true } = opts || {};
+  const { skipFlagged, applyCorrections = true, framing } = opts || {};
   const note = s => onStage && onStage(s);
   const { previewData, stats, group, origFolder, cull } = analyzed || await analyzeFileForBatch(file, onStage);
   if (cull.flagged && skipFlagged) {
@@ -22610,9 +22610,19 @@ async function batchProcessFile(file, goalId, onStage, opts, analyzed) {
   note("enhance");
   // A look keeps each photo's own auto-levels repair (a per-photo fix for a
   // washed-out range, not part of the style).
-  const finalAdj = look ? { ...blankAdj(), ...look.values, autoTone: baseAdj.autoTone || 0, wbTint: baseAdj.wbTint || 0 } : enhancementAgent(baseAdj, hdrId, stats);
+  // A saved look keeps what the correction measured about THIS photo that
+  // isn't a style: its levels/tint fixes, auto-straighten and screen-not-sky.
+  const finalAdj = look ? { ...blankAdj(), ...look.values, autoTone: baseAdj.autoTone || 0, wbTint: baseAdj.wbTint || 0,
+      rotation: baseAdj.rotation || 0, perspective: baseAdj.perspective || 0, skyOff: baseAdj.skyOff || 0 } : enhancementAgent(baseAdj, hdrId, stats);
+  // Re-processing a photo the user already framed (crop / straighten /
+  // perspective set in the viewer) keeps that framing instead of resetting it.
+  let crop = null;
+  if (framing) {
+    finalAdj.rotation = framing.rotation || 0; finalAdj.perspective = framing.perspective || 0;
+    if (framing.crop && (framing.crop.x > 0 || framing.crop.y > 0 || framing.crop.w < 1 || framing.crop.h < 1)) crop = framing.crop;
+  }
   note("render");
-  const { thumb, processed } = await renderAgent(previewData, finalAdj, stats);
+  const { thumb, processed } = await renderAgent(previewData, finalAdj, stats, crop);
   note("qa");
   // analyzeExposureOnly is a single cheap histogram pass, run directly on
   // the preview-resolution processed pixels -- exposure stats are stable
@@ -22638,6 +22648,7 @@ async function batchProcessFile(file, goalId, onStage, opts, analyzed) {
     score: fallback.overallScore,
     cullFlags: cull.flagged ? cull.reasons : null,
     qaFlags: qa.flagged ? qa.reasons : null,
+    ...(crop ? { crop } : {}),
   };
 }
 
@@ -24195,6 +24206,10 @@ function saveMyPresets(list) { try { localStorage.setItem(MY_PRESETS_KEY, JSON.s
 function lookValuesFromAdj(adj) {
   const v = {};
   ADJUSTMENTS.forEach(a => { v[a.id] = Math.round(adj[a.id] || 0); });
+  // The HDR look's own style settings (local tone mapping, detail pop, sky
+  // and building boosts) aren't sliders but are part of how the look looks:
+  // a preset saved from Smart HDR came back flat without them.
+  for (const k of ["hdrTone", "hdrPop", "skyBlue", "buildPop"]) if (adj[k]) v[k] = Math.round(adj[k] * 100) / 100;
   return v;
 }
 // Short "Brightness +14 · Warmth +10" summary of a look's biggest moves.
@@ -24290,8 +24305,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.14.2";
-const APP_BUILD = "2026-12-13 16:43";
+const APP_VERSION = "2.14.3";
+const APP_BUILD = "2026-12-13 16:55";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -25224,7 +25239,14 @@ function App() {
   const applyMyPreset=(p)=>{
     if(!img) return;
     saveHist();
-    const m={...adj,...p.values};
+    // Like a look, a saved preset goes on the photo as it was before any look
+    // (otherwise the previous look's hidden HDR settings stayed underneath
+    // and the same preset looked different depending on what was on before).
+    const base = hdrRef.current && lookBaseRef.current ? { ...lookBaseRef.current, rotation: adj.rotation, perspective: adj.perspective } : adj;
+    // ...with any earlier look/preset's hidden HDR settings cleared back to
+    // the correction's own, so only this preset's settings apply.
+    const clean = { ...base, hdrPop: 0, skyBlue: 0, buildPop: 0, hdrTone: (analyzedAdjRef.current && analyzedAdjRef.current.hdrTone) || 0 };
+    const m={...clean,...p.values};
     setAdj(m); hdrRef.current=null; setActiveHDR(null);
     enhancedAdjRef.current=m; setHasEnhanced(true); setViewMode(null);
     setPresetsOpen(false); showToast(p.name+" applied");
@@ -26230,7 +26252,8 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
             group:r.group, origFolder:r.origFolder,
             cull:{flagged:!!r.cullFlags, reasons:r.cullFlags||[]},
           };
-          const updated=await withScratchLock(()=>batchProcessFile(file, goalId, null, {applyCorrections:r.applyCorrections!==false}, analyzed));
+          const updated=await withScratchLock(()=>batchProcessFile(file, goalId, null, {applyCorrections:r.applyCorrections!==false,
+            framing:{crop:r.crop, rotation:(r.adj&&r.adj.rotation)||0, perspective:(r.adj&&r.adj.perspective)||0}}, analyzed));
           updates.set(idx, {...updated, fileIndex:r.fileIndex});
         }catch(err){
           console.error("[LensAI] Bulk HDR apply failed:", file&&file.name, err);
