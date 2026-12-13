@@ -24290,8 +24290,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.14.1";
-const APP_BUILD = "2026-12-04 21:01";
+const APP_VERSION = "2.14.2";
+const APP_BUILD = "2026-12-13 16:43";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -24309,6 +24309,7 @@ function App() {
                                         // source buildEditedExport decodes fresh from at Save/Share time
                                         // (kept small; the full-res pixel buffer is never held long-term)
   const analyzedAdjRef = useRef(null); // adj snapshot right after Analyze (corrections only, no HDR)
+  const lookBaseRef = useRef(null);    // adj before the current look was applied (see applyHDR)
   const enhancedAdjRef = useRef(null); // adj snapshot right after Enhance (corrections + HDR look)
 
   const [img,       setImg]       = useState(null);
@@ -24700,7 +24701,18 @@ function App() {
     // contrast/fade stay under the user's own slider control, and the
     // smartHDR-on-faces tuning below -- see computeHDRAdj (shared with the
     // Batch Agent so the two never drift out of sync) for both.
-    const m=computeHDRAdj(adj, id, imgStats);
+    // A look is always built on the photo as it was BEFORE any look -- the
+    // Analyze corrections plus the user's own slider edits -- never on top
+    // of the look currently applied. Building on `adj` stacked looks
+    // (Smart HDR -> Nature -> People kept adding brightness, saturation,
+    // clarity...), and even re-tapping the same look applied it twice.
+    // The base is captured whenever no look is active (every path that
+    // clears the look -- Analyze, Reset, new photo, My Presets -- clears
+    // hdrRef), so switching looks swaps cleanly. Framing (straighten,
+    // perspective) is kept from the current edit.
+    if (!hdrRef.current || !lookBaseRef.current) lookBaseRef.current = adj;
+    const base = { ...lookBaseRef.current, rotation: adj.rotation, perspective: adj.perspective };
+    const m=computeHDRAdj(base, id, imgStats);
     hdrRef.current=id; setActiveHDR(id); setAdj(m);
     enhancedAdjRef.current = m; setHasEnhanced(true); setViewMode(null);
     showToast("HDR "+p.label+" applied");
