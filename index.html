@@ -21050,14 +21050,31 @@ async function sceneVisionAgent(imageData, waitMs) {
     catch (e) { models = null; }
   }
   if (!models) return null;
+  // The models get a small copy at one of two FIXED sizes. On WebGL (iPhone
+  // Safari especially) every new input size compiles a fresh set of GPU
+  // shader programs -- seconds of frozen screen per photo, since every photo
+  // arrives at a different size -- and uploading a 1200px frame is wasted
+  // work: both models shrink their input to ~224-300px internally anyway.
+  // Boxes are read relative to the input's own size, so squashing to the
+  // fixed size doesn't change the areas/centres used below.
+  let input = imageData;
+  try {
+    const land = imageData.width >= imageData.height, VW = land ? 384 : 288, VH = land ? 288 : 384;
+    const bm = await createImageBitmap(imageData);
+    const c = document.createElement("canvas"); c.width = VW; c.height = VH;
+    c.getContext("2d").drawImage(bm, 0, 0, VW, VH);
+    if (typeof bm.close === "function") bm.close();
+    input = c;
+  } catch (e) { input = imageData; }
   let dets = [], preds = [];
   try {
-    dets = (await models.coco.detect(imageData, 20, 0.3)) || [];
-    preds = (await models.mobilenet.classify(imageData, 10)) || [];
+    dets = (await models.coco.detect(input, 20, 0.3)) || [];
+    preds = (await models.mobilenet.classify(input, 10)) || [];
   } catch (e) { return null; }
-  const A = imageData.width * imageData.height;
+  const IW = input.width, IH = input.height;
+  const A = IW * IH;
   const people = dets.filter(d => d.class === "person" && d.score >= 0.5)
-    .map(d => ({ area: d.bbox[2] * d.bbox[3] / A, score: d.score, cx: (d.bbox[0] + d.bbox[2] / 2) / imageData.width }));
+    .map(d => ({ area: d.bbox[2] * d.bbox[3] / A, score: d.score, cx: (d.bbox[0] + d.bbox[2] / 2) / IW }));
   const pBig = people.reduce((m, p) => Math.max(m, p.area), 0);
   const pSum = people.reduce((m, p) => m + p.area, 0);
   const nPeople = people.filter(p => p.area >= 0.012).length;
@@ -21185,9 +21202,19 @@ async function photoContentAgent(imageEl) {
   try { models = await Promise.race([loadVisionModels(), new Promise(r => setTimeout(() => r(null), 25000))]); }
   catch (e) { models = null; }
   if (!models) return null;
+  // Same fixed-size input as sceneVisionAgent (one shader set, no per-photo
+  // GPU recompiles, small upload); only counts are read here, no box sizes.
+  let input = imageEl;
+  try {
+    const iw = imageEl.naturalWidth || imageEl.width, ih = imageEl.naturalHeight || imageEl.height;
+    const land = iw >= ih, c = document.createElement("canvas");
+    c.width = land ? 384 : 288; c.height = land ? 288 : 384;
+    c.getContext("2d").drawImage(imageEl, 0, 0, c.width, c.height);
+    input = c;
+  } catch (e) { input = imageEl; }
   let dets = [], preds = [], inferErr = 0;
-  try { dets = (await models.coco.detect(imageEl)) || []; } catch (e) { inferErr++; }
-  try { preds = (await models.mobilenet.classify(imageEl, 5)) || []; } catch (e) { inferErr++; }
+  try { dets = (await models.coco.detect(input)) || []; } catch (e) { inferErr++; }
+  try { preds = (await models.mobilenet.classify(input, 5)) || []; } catch (e) { inferErr++; }
   const objects = {};
   // COCO detection is reliable for its classes, but its few food classes
   // (pizza, cake, donut...) can still misfire on unfamiliar dishes -- raw meat
@@ -23139,6 +23166,68 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop) {
   return applyGeometryToCanvas(cv, { rotation: adj.rotation, perspective: adj.perspective, crop });
 }
 
+// Low-memory AND multi-core full-res render for phones (single-photo Save):
+// the photo is drawn once into canvas A (untouched original) and processed in
+// small row bands (with TILE_HALO_ROWS of original rows either side), spread
+// over a few workers at a time; each band's core rows go into canvas B. Peak
+// memory is the two canvases plus a few small bands -- the all-workers tiled
+// path held several full-size working copies at once (~1.2GB on a 48MP photo,
+// past iPhone Safari's limit). Dehaze's whole-photo light estimate is summed
+// band by band first, exactly as the tiled path computes it. Output is pixel-
+// identical to a single-threaded render. Returns null if workers aren't
+// usable, so the caller can fall back to renderCanvasLeanFromBitmap.
+async function renderCanvasBandsParallel(image, adj, stats) {
+  const FULL_MAX = 12000;
+  let w = image.width, h = image.height;
+  if (w > FULL_MAX) { h = Math.round(h * FULL_MAX / w); w = FULL_MAX; }
+  if (h > FULL_MAX) { w = Math.round(w * FULL_MAX / h); h = FULL_MAX; }
+  ({ w, h } = _fitCanvasArea(w, h));
+  const cores = Math.max(1, (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2);
+  const lanes = Math.max(1, Math.min(3, cores - 1));
+  if (lanes < 2) return null;
+  let pool = null;
+  try { pool = makeRenderPool(lanes); } catch (e) { pool = null; }
+  if (!pool) return null;
+  const src = _getScratch("A", w, h), sctx = src.getContext("2d");
+  sctx.drawImage(image, 0, 0, w, h);
+  // The decoded bitmap (~190MB at 48MP) is spent once drawn.
+  if (typeof image.close === "function") image.close();
+  const dst = _getScratch("B", w, h), dctx = dst.getContext("2d");
+  try {
+    const H = TILE_HALO_ROWS, band = 512;
+    let atm = null;
+    if (adj.dehaze > 0) {
+      const tb = new Array(26).fill(0), ts = new Array(26).fill(null).map(() => [0, 0, 0]);
+      for (let y = 0; y < h; y += band) {
+        const bh = Math.min(band, h - y), d = sctx.getImageData(0, y, w, bh).data;
+        const { atmBuckets, atmBucketSums } = await dehazeAtmScan(d, w, bh);
+        for (let k = 0; k < 26; k++) { tb[k] += atmBuckets[k]; ts[k][0] += atmBucketSums[k][0]; ts[k][1] += atmBucketSums[k][1]; ts[k][2] += atmBucketSums[k][2]; }
+      }
+      atm = dehazeAtmFromBuckets(tb, ts);
+    }
+    const jobs = [];
+    for (let cs = 0; cs < h; cs += band) jobs.push(cs);
+    let next = 0;
+    const lane = async () => {
+      while (next < jobs.length) {
+        const cs = jobs[next++], ce = Math.min(h, cs + band), ss = Math.max(0, cs - H), se = Math.min(h, ce + H);
+        const slice = sctx.getImageData(0, ss, w, se - ss).data;
+        const buf = await pool.run(slice.buffer, w, se - ss, adj, stats, atm, ss, h);
+        const out = new Uint8ClampedArray(buf);
+        dctx.putImageData(new ImageData(out.slice((cs - ss) * w * 4, (ce - ss) * w * 4), w, ce - cs), 0, cs);
+      }
+    };
+    await Promise.all(Array.from({ length: lanes }, lane));
+  } catch (e) {
+    pool.close(); return null;
+  }
+  pool.close();
+  // Canvas A (the original) is no longer needed; free its backing store
+  // before the geometry canvases are made.
+  src.width = src.height = 1; _scratchA = null;
+  return applyGeometryToCanvas(dst, { rotation: adj.rotation, perspective: adj.perspective });
+}
+
 async function exportOrganizeAgent(results, files, onProgress, asFiles) {
   const usable = results.filter(r => !r.error && !r.culled && r.adj);
   const byFile = new Map();
@@ -24834,10 +24923,41 @@ function App() {
       // is safe to hand to processPixels with {inPlace:true}, skipping the
       // extra full-resolution copy the live editor's own cached data would
       // otherwise require.
+      const srcStats = statsRef.current;
+      let exportCv;
+      // PHONES: memory-lean render. The tiled path below runs the pixel work
+      // in several workers, each holding its own working copies -- a 48MP
+      // Save peaked at ~1.2GB, past what iPhone Safari allows a page, so the
+      // app was killed mid-export ("crash"). The lean path draws the photo
+      // once into one canvas and processes it in row bands inside it (the
+      // same renderer the batch export uses on phones, pixel-identical to a
+      // full render). Dehaze needs one whole-photo statistic first, so photos
+      // with Dehaze use the banded variant that computes it up front.
+      if (_isMobileDevice() && srcFileRef.current) {
+        const bm0 = await decodeAgent(srcFileRef.current);
+        // Up to ~30MP (12-24MP phone photos): multi-core bands, fast. Bigger
+        // (48MP): the single-thread lean render -- slower, but its peak
+        // (~0.6GB at 48MP vs ~0.86GB) keeps clear of the phone's limit.
+        const bigPhoto = bm0.width * bm0.height > 30e6;
+        exportCv = bigPhoto ? null : await renderCanvasBandsParallel(bm0, exportAdj, srcStats);
+        if (!exportCv) {
+          // Big photo, or workers unavailable/failed: single-threaded, low-memory.
+          let bm = bm0;
+          if (!bigPhoto) { try { if (typeof bm0.close === "function") bm0.close(); } catch (e) {} bm = await decodeAgent(srcFileRef.current); }
+          if (!(exportAdj.dehaze > 0)) {
+            exportCv = await renderCanvasLeanFromBitmap(bm, exportAdj, srcStats, null);
+          } else {
+          const data = drawFullResFromBitmap(bm);
+          const pr = await processPixelsBanded(data, exportAdj, srcStats);
+          _releasePixelScratch();
+          exportCv = applyGeometryToCanvas(imageDataToCanvas(pr), { rotation: exportAdj.rotation, perspective: exportAdj.perspective });
+          }
+        }
+        await new Promise(r=>setTimeout(r,0));
+      } else {
       let srcData, freshDecode = true;
       try { srcData = drawFullResFromBitmap(await decodeAgent(srcFileRef.current)); }
       catch (e) { srcData = img; freshDecode = false; } // defensive fallback -- should not happen
-      const srcStats = statsRef.current;
       // inPlace only when srcData is the fresh, single-use decode above -- the
       // defensive `img` fallback is the live editor's own cached preview data,
       // which must NOT be mutated (see processPixels' inPlace note).
@@ -24875,13 +24995,14 @@ function App() {
       // an ad-hoc canvas would otherwise add on top of everything else alive
       // during export -- the actual cause of an intermittent OOM crash on Save
       // for large photos.
-      let exportCv=expWarped;
+      exportCv=expWarped;
       if (exportAdj.rotation) {
         const rotDst=_getScratch(expWarped===_scratchA?"B":"A", expW, expH);
         const octx=rotDst.getContext("2d");
         if (!octx) throw new Error("Could not create export canvas");
         applyRotation(octx, expWarped, expW, expH, exportAdj.rotation);
         exportCv=rotDst;
+      }
       }
       // Quarter-turn / mirror next, so the crop below (which the user drew on
       // the turned preview) lines up. No-op (no allocation) when unrotated.
