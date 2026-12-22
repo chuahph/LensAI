@@ -21816,11 +21816,16 @@ const COLLAGE_ASPECTS = [
 // (buildCollageCanvas does so immediately, one photo at a time -- never holds
 // more than one decoded photo in memory at once, the same discipline the zip-
 // export loop uses for the same reason).
-async function collageSourceCanvas(file, adj, stats, crop) {
+async function collageSourceCanvas(file, adj, stats, crop, maxDim) {
   const image = await decodeAgent(file);
   let w = image.width, h = image.height;
-  if (w > COLLAGE_SRC_MAX_DIM) { h = Math.round(h * COLLAGE_SRC_MAX_DIM / w); w = COLLAGE_SRC_MAX_DIM; }
-  if (h > COLLAGE_SRC_MAX_DIM) { w = Math.round(w * COLLAGE_SRC_MAX_DIM / h); h = COLLAGE_SRC_MAX_DIM; }
+  // Only as many pixels as the photo's cell can show: a 48MP photo in a
+  // 9-photo collage used to be decoded, processed and warped at full size
+  // (~1GB of buffers on the way), the same pattern that crashed iPhone
+  // exports.
+  const cap = Math.max(256, Math.min(COLLAGE_SRC_MAX_DIM, Math.round(maxDim || COLLAGE_SRC_MAX_DIM)));
+  if (w > cap) { h = Math.round(h * cap / w); w = cap; }
+  if (h > cap) { w = Math.round(w * cap / h); h = cap; }
   const cv = _getScratch("A", w, h);
   const ctx = cv.getContext("2d");
   ctx.drawImage(image, 0, 0, w, h);
@@ -22492,7 +22497,10 @@ function drawFilmReelSprockets(ctx, W, H, bgColor) {
 // coordinate space) reproduces an identical-looking gap at final resolution.
 async function buildCollageCanvas(order, files, mode, aspectW, aspectH, gapFrac, bgColor, onProgress, manualFracs, manualSplitRatio, maxArea) {
   const ratio = aspectW / aspectH;
-  const area = maxArea || COLLAGE_MAX_AREA_LEVELS[0];
+  // iOS before 18 silently draws NOTHING into a canvas over 16.7MP (no
+  // error, so the old fallback never kicked in and the collage came out
+  // blank); phones also can't afford a 48MP canvas plus its JPEG encode.
+  const area = Math.min(maxArea || COLLAGE_MAX_AREA_LEVELS[0], _maxCanvasPixels() * 0.98, _isMobileDevice() ? 24e6 : Infinity);
   let W = Math.round(Math.sqrt(area * ratio));
   let H = Math.round(Math.sqrt(area / ratio));
   const gap = gapFrac * Math.max(W, H);
@@ -22532,7 +22540,9 @@ async function buildCollageCanvas(order, files, mode, aspectW, aspectH, gapFrac,
     const cell = cells[i];
     if (file && cell) {
       try {
-        const srcCv = await collageSourceCanvas(file, r.adj, r.stats, r.crop);
+        const cr = r.crop || { w: 1, h: 1 };
+        const need = Math.max(cell.w || W, cell.h || H) * Math.max(1, r._zoom || 1) * 1.25 / Math.max(0.05, Math.min(cr.w || 1, cr.h || 1));
+        const srcCv = await collageSourceCanvas(file, r.adj, r.stats, r.crop, need);
         drawCollageCell(ctx, srcCv, cell, mode, { zoom: r._zoom, offX: r._offX, offY: r._offY, rot: r._rot });
       } catch (e) { /* one photo failing to decode shouldn't blank the whole collage -- leave its cell as background */ }
     }
@@ -24525,8 +24535,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.16.0";
-const APP_BUILD = "2026-12-22 21:27";
+const APP_VERSION = "2.16.1";
+const APP_BUILD = "2026-12-23 00:38";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
