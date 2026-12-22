@@ -22639,6 +22639,12 @@ function photoSignature(pd, fileTime) {
   return { d, m, c: c.map(v => Math.round(v * k)), ar: W / H, t: fileTime || 0 };
 }
 
+function _exifDateMs(s) {
+  const m = typeof s === "string" && s.match(/^(\d{4}):(\d\d):(\d\d)[ T](\d\d):(\d\d):(\d\d)/);
+  if (!m) return 0;
+  const t = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+  return isFinite(t) && +m[1] > 1990 ? t : 0;
+}
 function _hamming8(a, b, ma, mb) { let n = 0; for (let i = 0; i < 8; i++) { let x = (a[i] ^ b[i]) & (ma ? (ma[i] | mb[i]) : 255); while (x) { n += x & 1; x >>= 1; } } return n; }
 // Colour distance after removing each photo's overall brightness / colour
 // shift, so the same scene shot at a different exposure still matches.
@@ -22688,8 +22694,21 @@ function bestShotGroups(results, override) {
     for (const [gid, mem] of sets) {
       const sm = mem.reduce((a, i) => a + ((results[i].stats || {}).sharpness || 0), 0) / mem.length;
       const ranked = mem.map(i => [i, bestShotRank(results[i], sm)]).sort((p, q) => q[1] - p[1]);
-      const pick = override && override.has(gid) && mem.includes(override.get(gid)) ? override.get(gid) : ranked[0][0];
-      ranked.forEach(([i], k) => out.set(i, { gid, size: mem.length, best: i === pick, rank: k + 1, members: ranked.map(p => p[0]) }));
+      const userPick = !!(override && override.has(gid) && mem.includes(override.get(gid)));
+      const pick = userPick ? override.get(gid) : ranked[0][0];
+      let why = null;
+      if (mem.length > 1) {
+        const bp = results[pick], bs = bp.stats || {}, others = mem.filter(i => i !== pick).map(i => results[i]);
+        const oSharp = Math.max(...others.map(r => (r.stats || {}).sharpness || 0)), oScore = Math.max(...others.map(r => r.score || 0));
+        const bits = [];
+        if (userPick) bits.push("your pick");
+        if ((bs.sharpness || 0) > oSharp * 1.1 + 1) bits.push("sharpest (+" + Math.round(((bs.sharpness || 0) / Math.max(1, oSharp) - 1) * 100) + "%)");
+        if ((bp.score || 0) > oScore) bits.push("highest score " + bp.score + " vs " + oScore);
+        else if ((bp.score || 0) === oScore) bits.push("score " + bp.score);
+        if (others.some(r => r.cullFlags || r.qaFlags || (r.stats || {}).isBlurry) && !(bp.cullFlags || bp.qaFlags || bs.isBlurry)) bits.push("no problems flagged");
+        why = bits.join(", ") || "best overall balance";
+      }
+      ranked.forEach(([i], k) => out.set(i, { gid, size: mem.length, best: i === pick, rank: k + 1, why, members: ranked.map(p => p[0]) }));
     }
   }
   return out;
@@ -22719,7 +22738,13 @@ async function analyzeFileForBatch(file, onStage) {
   const origFolder = await locationGroupAgent(file);
   note("cull");
   const cull = cullAgent(stats);
-  let sig = null; try { sig = photoSignature(previewData, file.lastModified); } catch (e) {}
+  // Capture time for the "shot moments apart" rule comes only from the
+  // photo's own EXIF: the iPhone photo picker stamps every file's
+  // lastModified with the moment it was picked, which would make a whole
+  // batch look like one burst.
+  let shotAt = 0;
+  try { const ex = await readExifGpsAndDate(file); shotAt = _exifDateMs(ex && ex.dateTaken); } catch (e) {}
+  let sig = null; try { sig = photoSignature(previewData, shotAt); } catch (e) {}
   return { previewData, stats, group, origFolder, cull, sig };
 }
 
@@ -24500,8 +24525,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.15.0";
-const APP_BUILD = "2026-12-21 13:17";
+const APP_VERSION = "2.16.0";
+const APP_BUILD = "2026-12-22 21:27";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -27224,6 +27249,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
                 onClick:()=>{ if(!selectMode) enter("collage"); else { setSelectIntent("collage"); setCollageOpen(true); } },
                 title:selectMode?(n>COLLAGE_MAX_PHOTOS?"Collage takes up to "+COLLAGE_MAX_PHOTOS+" photos -- deselect some":n<2?"Select 2 to "+COLLAGE_MAX_PHOTOS+" photos for a collage":"Combine the "+n+" selected photos into one collage"):"Pick 2-"+COLLAGE_MAX_PHOTOS+" photos for a collage"}));
           })(),
+          !busy&&bestOnly&&simSets===0&&doneCount>1&&React.createElement("div",{style:{fontSize:12,color:"var(--muted2)",padding:"8px 2px"}},"Best shots: no similar photos found \u2014 every photo is kept."),
           !busy&&simSets>0&&(function(){
             const keep=bestIdxs().length, tot=results.filter(r=>r&&!r.error&&!r.culled&&r.adj).length;
             return React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:10,padding:"12px 14px",borderRadius:14,border:"1px solid "+BORD,background:"var(--surf)",marginTop:4}},
@@ -27312,7 +27338,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
             simSet&&React.createElement("button",{
               onClick:()=>{ if(bs.best) setBestOpen(o=>o===bs.gid?null:bs.gid); else pickBest(bs.gid,ridx); },
               "aria-label":bs.best?("Best of "+bs.size+" similar photos"+(bestOnly?(bestOpen===bs.gid?", hide the others":", show the others"):"")):("Similar photo, ranked "+bs.rank+" of "+bs.size+". Use this one as the best"),
-              title:bs.best?"Best of "+bs.size+" similar photos":"Use this one instead",
+              title:bs.best?"Best of "+bs.size+" similar photos: "+bs.why:"Use this one instead",
               style:{position:"absolute",top:6,left:selectable?30:6,height:24,padding:"0 8px",borderRadius:12,border:"none",display:"flex",alignItems:"center",gap:4,fontSize:11,fontWeight:800,cursor:"pointer",fontFamily:"inherit",
                 background:bs.best?"linear-gradient(135deg,#b45309,#c2410c)":"rgba(6,8,15,0.72)",color:"#fff",boxShadow:"0 2px 6px rgba(0,0,0,0.35)"}},
               bs.best?("\u2605 Best of "+bs.size+(bestOnly?(bestOpen===bs.gid?" \u25b4":" \u25be"):"")):("#"+bs.rank+" \u00b7 Use this")),
@@ -27388,6 +27414,11 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
             React.createElement("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8}},
               React.createElement("div",{style:{fontSize:11,fontWeight:800,letterSpacing:"0.1em",textTransform:"uppercase",color:"var(--faint)"}},heading),
               isOriginal&&shown.score!=null&&React.createElement("div",{style:{display:"flex",alignItems:"baseline",gap:1}},React.createElement("span",{style:{fontFamily:"'Space Grotesk',system-ui",fontWeight:800,fontSize:16,color:"var(--accent-text)",lineHeight:1}},shown.score),React.createElement("span",{style:{fontSize:12,color:"var(--faint)",fontWeight:600}},"/100"))),
+            (()=>{ const bsi=bestInfo.get(editIdx); if(!bsi||bsi.size<2) return null;
+              return React.createElement("div",{style:{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",fontSize:12,fontWeight:700,color:"var(--text2)"}},
+                React.createElement("span",{"aria-hidden":true,style:{color:ink("#d97706"),fontSize:14}},"\u2605"),
+                React.createElement("span",{style:{flex:1,minWidth:0}},bsi.best?("Best of "+bsi.size+" similar shots \u2014 "+bsi.why):("Similar shot, ranked #"+bsi.rank+" of "+bsi.size)),
+                !bsi.best&&React.createElement("button",{onClick:()=>pickBest(bsi.gid,editIdx),style:{height:30,padding:"0 10px",borderRadius:9,border:"1.5px solid var(--bord)",background:"var(--surf)",color:"var(--text)",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},"Use as best")); })(),
             isOriginal&&s.scene&&React.createElement("div",{style:{fontSize:12,color:"var(--accent-text)",fontWeight:700}},s.scene[0].toUpperCase()+s.scene.slice(1)+" scene detected"),
             showHdr&&(shown.hdrLabel||shown.stats&&shown.stats.scene)&&React.createElement("div",{style:{fontSize:12,color:"var(--accent-text)",fontWeight:700}},
               (shown.hdrLabel?"HDR: "+shown.hdrLabel:"No HDR preset")+(shown.stats&&shown.stats.scene?" -- detected as "+shown.stats.scene+" scene":"")),
