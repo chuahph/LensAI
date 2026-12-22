@@ -18452,6 +18452,7 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
   }
   const orig = _snapshot(out);
   const op = _skyLumaPlane(orig, w, h);
+  const tgo = ea.toneGrid, tgv = tgo && tgo.v, tgw = tgo && tgo.gw, tgh = tgo && tgo.gh;
   const lumaAt = o => op[o >> 2];
   for (let y = 0; y < h; y++) {
     if (y > 0 && y % chunkRows === 0) await _tick();
@@ -18471,6 +18472,17 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
       // --- Blue sky weight: blue clearly above red and not below green.
       const blue = sm(blueLo, blueHi, b - r) * sm(-12, 4, b - g) * sm(0.16, 0.32, lum) * (1 - sm(0.9, 0.985, lum));
       let wSky = blue * yMask * s;
+      // Judge "is this sky" on how bright the area was in the ORIGINAL photo
+      // (analysis tone grid, log2 linear light), not after HDR lifted it: a
+      // dark navy ceiling or wall lifted into sky brightness used to get the
+      // full blue boost and turn violet. Real sky -- even a deep blue-hour
+      // one -- is far brighter than that in the original.
+      if (wSky > 0.01 && tgv) {
+        const fx = Math.min(tgw - 1, Math.max(0, x / w * tgw - 0.5)), fy = Math.min(tgh - 1, Math.max(0, yFrac * tgh - 0.5));
+        const x0 = fx | 0, y0 = fy | 0, x1 = Math.min(tgw - 1, x0 + 1), y1 = Math.min(tgh - 1, y0 + 1), ax = fx - x0, ay = fy - y0;
+        const lv = (tgv[y0 * tgw + x0] * (1 - ax) + tgv[y0 * tgw + x1] * ax) * (1 - ay) + (tgv[y1 * tgw + x0] * (1 - ax) + tgv[y1 * tgw + x1] * ax) * ay;
+        wSky *= sm(-5.0, -3.8, lv);
+      }
       // Sky seen through a structure (gaps in a lattice tower, between
       // branches): deepening it there darkens the structure into a heavy
       // mass, so the blue boost eases off where edges crowd in within 2px.
@@ -19495,6 +19507,7 @@ async function processPixels(src, adj, imgStats, opts) {
     if (skyStr > 0.12 && !adj.skyOff) await enhanceSky(out, w, h, skyStr, toneBias, {
       shadows: adj.shadows, contrast: adj.contrast, hdrPop: adj.hdrPop, skyBlue: adj.skyBlue,
       structure: adj.structure, sharpening: adj.sharpening, highlights: adj.highlights,
+      toneGrid: imgStats && imgStats.toneGrid,
     }, rowOffset, trueHeight);
   }
 
@@ -24645,7 +24658,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.17.0";
+const APP_VERSION = "2.17.1";
 const APP_BUILD = "2026-12-23 01:04";
 
 function App() {
