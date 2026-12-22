@@ -18376,6 +18376,13 @@ function _tick() {
 // Only processPixelsTiled's per-tile worker calls pass real values here, since
 // a tile is a partial ROW BAND of a larger photo and needs to know where that
 // band actually sits.
+// Rec.601 luma of every pixel as one plane (Float64, so the values are
+// bit-for-bit what the per-pixel expression gives).
+function _skyLumaPlane(px, w, h) {
+  const n = w * h, lp = new Float64Array(n);
+  for (let i = 0, o = 0; i < n; i++, o += 4) lp[i] = px[o] * 0.299 + px[o + 1] * 0.587 + px[o + 2] * 0.114;
+  return lp;
+}
 async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, trueHeight) {
   // Sky & cloud polish. Every pixel gets a SOFT membership weight (how
   // sky-blue / how cloud-like it is, from smooth ramps on hue, brightness and
@@ -18412,7 +18419,10 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
     // pixel's -- evens that out on sky and cloud pixels only, while cloud
     // edges and the skyline (big brightness steps) are left alone.
     const src = _snapshot(out);
-    const L = (o) => src[o] * 0.299 + src[o + 1] * 0.587 + src[o + 2] * 0.114;
+    // Luma of every pixel computed once (it was recomputed for all 9
+    // neighbours of every sky pixel -- ~10x per pixel).
+    const lp = _skyLumaPlane(src, w, h);
+    const L = (o) => lp[o >> 2];
     for (let y = 2; y < h - 2; y++) {
       if (y > 2 && y % chunkRows === 0) await _tick();
       const yM = 1 - sm(0.45, 0.85, (rowOff + y) / trueH);
@@ -18441,7 +18451,8 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
     }
   }
   const orig = _snapshot(out);
-  const lumaAt = o => orig[o] * 0.299 + orig[o + 1] * 0.587 + orig[o + 2] * 0.114;
+  const op = _skyLumaPlane(orig, w, h);
+  const lumaAt = o => op[o >> 2];
   for (let y = 0; y < h; y++) {
     if (y > 0 && y % chunkRows === 0) await _tick();
     const yFrac = (rowOff + y) / trueH;
@@ -18486,10 +18497,10 @@ async function enhanceSky(out, w, h, strength, toneBias, extraAdj, rowOffset, tr
         // into a solid band and shifts the hue).
         let kk = k;
         const dR = (r - Y) * (1 + tb * 0.04), dG = g - Y, dB = (b - Y) * (1 - tb * 0.04);
-        for (const dc of [dR, dG, dB]) {
-          if (dc < -0.5) kk = Math.min(kk, Math.max(1, (Yd - 4) / -dc));
-          else if (dc > 0.5) kk = Math.min(kk, Math.max(1, (251 - Yd) / dc));
-        }
+        // (unrolled -- this used to allocate a 3-element array per sky pixel)
+        if (dR < -0.5) kk = Math.min(kk, Math.max(1, (Yd - 4) / -dR)); else if (dR > 0.5) kk = Math.min(kk, Math.max(1, (251 - Yd) / dR));
+        if (dG < -0.5) kk = Math.min(kk, Math.max(1, (Yd - 4) / -dG)); else if (dG > 0.5) kk = Math.min(kk, Math.max(1, (251 - Yd) / dG));
+        if (dB < -0.5) kk = Math.min(kk, Math.max(1, (Yd - 4) / -dB)); else if (dB > 0.5) kk = Math.min(kk, Math.max(1, (251 - Yd) / dB));
         nr = Yd + dR * kk;
         ng = Yd + dG * kk;
         nb = Yd + dB * kk;
@@ -18711,8 +18722,18 @@ async function processPixels(src, adj, imgStats, opts) {
   // it mid-render. Only safe when the caller's src is freshly decoded and
   // single-use (renderFullFromData's batch/export data); the live editor
   // must NOT use it, since it caches and re-reads the original `img`.
-  const out = (opts && opts.inPlace) ? src.data : new Uint8ClampedArray(src.data);
   const w=src.width, h=src.height;
+  // Dehaze's atmospheric light comes from the ORIGINAL pixels on every path:
+  // the tiled/banded renders (desktop export, phone save, previews) can only
+  // measure it before any tile is processed, and this single-pass path used
+  // to measure it after steps 1-9 had changed the pixels -- so a saved photo
+  // with Dehaze on could come out noticeably different from the screen.
+  let _atm0 = opts && opts.precomputedDehazeAtm;
+  if (adj.dehaze > 0 && !_atm0) {
+    const { atmBuckets, atmBucketSums } = await dehazeAtmScan(src.data, w, h);
+    _atm0 = dehazeAtmFromBuckets(atmBuckets, atmBucketSums);
+  }
+  const out = (opts && opts.inPlace) ? src.data : new Uint8ClampedArray(src.data);
   const chunkRows = _chunkRows(w);
   // rowOffset/trueHeight: only set by processPixelsTiled's per-tile worker
   // calls, where `src` is a partial ROW BAND of a larger photo, not the whole
@@ -19240,7 +19261,7 @@ async function processPixels(src, adj, imgStats, opts) {
     if (imgStats && !imgStats.isHazy && !imgStats.isWashedSky) {
       dehazeScale *= 0.55;
     }
-    await dehazePass(out, w, h, adj.dehaze*dehazeScale, opts && opts.precomputedDehazeAtm);
+    await dehazePass(out, w, h, adj.dehaze*dehazeScale, _atm0);
   }
 
   // 11. Structure - broad-radius local-contrast ("clarity") pop, damped on
@@ -21644,7 +21665,7 @@ function enhancementAgent(baseAdj, hdrId, stats) {
 // pixels QA re-checks; the full-resolution downloadable photo is a
 // separate, on-demand step (fullRenderAgent below).
 async function renderAgent(data, adj, stats, crop, opts) {
-  const processed = await processPixels(data, adj, stats);
+  const processed = await processPixelsPreview(data, adj, stats);
   let outCv = imageDataToCanvas(processed);
   outCv = applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, crop });
   // Thumbnail drawn before this function returns -- imageDataToCanvas
@@ -23055,7 +23076,7 @@ function _renderWorkerSource() {
   // scan itself on the main thread and passes precomputedDehazeAtm in below,
   // since a per-tile worker only ever sees a SLICE of the image and can't
   // reproduce the whole-image scan on its own.
-  const named = [_chunkRows, _snapshot, _lumaPlane, _buildMap, dehazeAtmScan, dehazeAtmFromBuckets, dehazePass, enhanceSky, autoLevelsLut, processPixels];
+  const named = [_chunkRows, _snapshot, _lumaPlane, _skyLumaPlane, _buildMap, dehazeAtmScan, dehazeAtmFromBuckets, dehazePass, enhanceSky, autoLevelsLut, processPixels];
   const src =
     "let _scratchBuf=null,_lumaScratchBuf=null;\n" +
     "const clamp=" + clamp.toString() + ";\n" +
@@ -23165,18 +23186,107 @@ const TILE_HALO_ROWS = 32;
 // wouldn't help or isn't safe -- too few rows to tile meaningfully, Workers
 // unavailable, or anything throws -- so this can only ever speed Save up, never
 // change its output or reliability.
+// Preview renders (editor live view, Analyze/Enhance/look switches, batch
+// thumbnails) used to run processPixels single-threaded on the main thread:
+// ~0.7-1.1s per 1200px render, several per Analyze/Enhance. They now share
+// one persistent worker pool (no per-render worker start-up) and split the
+// image into row tiles exactly like the export path -- pixel-identical
+// output, because every tile carries TILE_HALO_ROWS of context.
+let _previewPool = null, _previewPoolIdle = null;
+function _getPreviewPool() {
+  if (_previewPoolIdle) { clearTimeout(_previewPoolIdle); _previewPoolIdle = null; }
+  if (!_previewPool) {
+    const cores = Math.max(1, (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2);
+    const n = Math.max(2, Math.min(cores, 4));
+    try { _previewPool = makeRenderPool(n); if (_previewPool) _previewPool.size = n; } catch (e) { _previewPool = null; }
+  }
+  return _previewPool;
+}
+function _parkPreviewPool() {
+  // Free the workers after a few minutes of no preview work.
+  if (_previewPoolIdle) clearTimeout(_previewPoolIdle);
+  _previewPoolIdle = setTimeout(() => { if (_previewPool) { _previewPool.close(); _previewPool = null; } _previewPoolIdle = null; _previewWarm = null; }, 300000);
+}
+// A fresh worker runs processPixels un-optimised until its JIT warms up,
+// so the first real render on a cold pool was barely faster than the
+// single-threaded one. One small throwaway render per worker, started as
+// soon as a photo is being opened, gets them warm before the user taps.
+let _previewWarm = null;
+let WARM_PASSES = 5;
+function warmPreviewPool() {
+  if (_previewWarm) return _previewWarm;
+  const pool = _getPreviewPool();
+  if (!pool) return Promise.resolve();
+  const w = 800, h = 600, base = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4, n = (x * 7 + y * 13) % 17;
+    base[i] = y < h / 3 ? 110 + n : 60 + (x % 50) + n; base[i + 1] = y < h / 3 ? 150 + n : 70 + (y % 40); base[i + 2] = y < h / 3 ? 220 : 50 + n; base[i + 3] = 255;
+  }
+  const adj = Object.assign(blankAdj(), { brightness: 8, contrast: 20, saturation: 20, ambiance: 10, highlights: -20, shadows: 25, warmth: 4, sharpening: 30, structure: 20, dehaze: 10, vignette: 5, hdrTone: 0.6, hdrPop: 0.4, skyBlue: 1, buildPop: 1, noiseReduction: 10 });
+  const stats = { sharpness: 40, contrast: 50, hasSky: true, skyRatio: 0.3, isHazy: true };
+  // Two passes per worker: the optimising JIT only kicks in after a hot
+  // loop has run for a while.
+  const pass = () => Promise.all(Array.from({ length: pool.size || 2 }, () => pool.run(base.slice().buffer, w, h, adj, stats, null, 0, h).catch(() => {})));
+  let chain = pass();
+  for (let k = 1; k < WARM_PASSES; k++) chain = chain.then(pass);
+  _previewWarm = chain.then(() => _parkPreviewPool());
+  return _previewWarm;
+}
+// Speculative previews: right after a photo opens, the editor renders the
+// result Analyze will show and then the one Enhance will show, in the
+// background workers. When the user taps, the matching render is picked up
+// here (finished, or still in flight) instead of starting from scratch.
+// Keyed per source image + stats object + the adjustment values that feed
+// processPixels (rotation/perspective are post-render warps, not part of it).
+const _specCache = new WeakMap();
+let _statsIds = new WeakMap(), _statsNext = 1;
+function _specKey(adj, stats) {
+  let sid = stats ? _statsIds.get(stats) : 0;
+  if (stats && !sid) { sid = _statsNext++; _statsIds.set(stats, sid); }
+  return sid + "|" + Object.keys(adj).filter(k => adj[k] && k !== "rotation" && k !== "perspective").sort().map(k => k + ":" + adj[k]).join(",");
+}
+function speculatePreview(src, adj, imgStats) {
+  if (!src || !adj) return null;
+  let m = _specCache.get(src);
+  if (!m) { m = new Map(); _specCache.set(src, m); }
+  const key = _specKey(adj, imgStats);
+  if (m.has(key)) return m.get(key);
+  const pr = _processPixelsPreviewRaw(src, adj, imgStats);
+  m.set(key, pr);
+  pr.catch(() => m.delete(key));
+  while (m.size > 6) m.delete(m.keys().next().value);
+  return pr;
+}
+async function processPixelsPreview(src, adj, imgStats, opts) {
+  if (!(opts && opts.inPlace)) {
+    const m = _specCache.get(src);
+    const hit = m && m.get(_specKey(adj, imgStats));
+    if (hit) { try { return await hit; } catch (e) { /* fall through */ } }
+  }
+  return _processPixelsPreviewRaw(src, adj, imgStats, opts);
+}
+async function _processPixelsPreviewRaw(src, adj, imgStats, opts) {
+  // The unedited view is a cheap pass: not worth a worker round trip.
+  if (!Object.keys(adj).some(k => adj[k])) return processPixels(src, adj, imgStats, opts);
+  const pool = _getPreviewPool();
+  if (!pool) return processPixels(src, adj, imgStats, opts);
+  try { return await processPixelsTiled(src, adj, imgStats, Object.assign({}, opts, { pool, tiles: pool.size })); }
+  finally { _parkPreviewPool(); }
+}
+
 async function processPixelsTiled(src, adj, imgStats, opts) {
   const w = src.width, h = src.height;
   const cores = Math.max(1, (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2);
-  const tileCount = Math.max(1, Math.min(cores, 8));
+  const tileCount = (opts && opts.tiles) || Math.max(1, Math.min(cores, 8));
+  const sharedPool = opts && opts.pool;
   // Not worth tiling: too few rows per tile to clear the halo overlap sensibly
   // (each tile would be mostly halo), or only one core anyway -- run the
   // ordinary single-threaded path untouched.
   if (tileCount < 2 || h < TILE_HALO_ROWS * 4) {
     return processPixels(src, adj, imgStats, opts);
   }
-  let pool = null;
-  try { pool = makeRenderPool(tileCount); } catch (e) { pool = null; }
+  let pool = sharedPool || null;
+  if (!pool) { try { pool = makeRenderPool(tileCount); } catch (e) { pool = null; } }
   if (!pool) return processPixels(src, adj, imgStats, opts);
 
   try {
@@ -23223,10 +23333,10 @@ async function processPixelsTiled(src, adj, imgStats, opts) {
       // at their true position in the final output.
       out.set(processed.subarray(srcOffset, srcOffset + coreRows * w * 4), dstOffset);
     }
-    pool.close();
+    if (!sharedPool) pool.close();
     return new ImageData(out, w, h);
   } catch (e) {
-    if (pool) pool.close();
+    if (pool && !sharedPool) pool.close();
     // Any failure (a worker error, an unexpected exception) -- fall back to the
     // proven single-threaded path rather than surface a broken/partial export.
     return processPixels(src, adj, imgStats, opts);
@@ -24535,7 +24645,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.16.1";
+const APP_VERSION = "2.17.0";
 const APP_BUILD = "2026-12-23 00:38";
 
 function App() {
@@ -24629,6 +24739,32 @@ function App() {
   // Hold the screen-wake-lock for as long as a photo is open: live preview
   // re-renders (and the eventual full-res Save) keep the CPU busy on every
   // slider drag, and a screen timeout mid-edit would suspend that work.
+  // Start and JIT-warm the preview render workers while the app is idle,
+  // so the first Analyze/Enhance already runs at full speed.
+  useEffect(()=>{
+    const t=setTimeout(()=>{ const go=()=>{ try { warmPreviewPool(); } catch (e) {} };
+      if (typeof requestIdleCallback==="function") requestIdleCallback(go,{timeout:4000}); else go(); },1500);
+    return ()=>clearTimeout(t);
+  },[]);
+  // Pre-render what Analyze and then Enhance will show for this photo (see
+  // speculatePreview). Mirrors analyze()/autoApplyAfterAnalysis()/applyHDR()
+  // for a freshly opened photo; if the user edits first, the keys simply
+  // won't match and the normal render runs.
+  useEffect(()=>{
+    if (!img||!imgStats||analyzed) return;
+    const t=setTimeout(()=>{
+      try {
+        const st=statsRef.current||imgStats;
+        const fb=buildFallback(st), fx={};
+        Object.entries(fb.adjustments||{}).forEach(([k,v])=>{ if(v.rec!==0) fx[k]=v.rec; });
+        const na={...blankAdj(),rotation:0,perspective:0,saturation:0,contrast:0,fade:0};
+        Object.entries(fx).forEach(([k,v])=>{ na[k]=v; });
+        const p1=speculatePreview(img,na,st);
+        if(autoHDR) (p1||Promise.resolve()).then(()=>{ if(statsRef.current===st||imgStats===st) speculatePreview(img,computeHDRAdj(na,autoHDR,imgStats),imgStats); }).catch(()=>{});
+      } catch (e) {}
+    },250);
+    return ()=>clearTimeout(t);
+  },[img,imgStats,autoHDR,analyzed]);
   useEffect(()=>{
     if (!img) return;
     acquireWakeLock();
@@ -24673,7 +24809,7 @@ function App() {
       if (cache.img === img && cache.key === key) {
         processed = cache.data;
       } else {
-        processed = await processPixels(img, displayAdj, statsRef.current);
+        processed = await processPixelsPreview(img, displayAdj, statsRef.current);
         if (cancelled) return;
         processedCacheRef.current = { img, key, data: processed };
       }
