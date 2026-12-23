@@ -21575,10 +21575,17 @@ async function shareImageWithCaption(fileOrFiles, caption) {
   const files = Array.isArray(fileOrFiles) ? fileOrFiles : [fileOrFiles];
   if (!files.length) return "cancelled";
   const text = (caption || "").trim();
-  if (text) await copyTextToClipboard(text);
+  // The caption goes to the clipboard only -- NOT into the share itself.
+  // Sharing photos together with text (a pasted Claude write-up especially)
+  // made iOS drop "Save Image" from the share sheet and left image-only
+  // apps (Instagram, Xiaohongshu, Facebook's photo post) missing or
+  // rejecting the share. Photos alone get every option; the user pastes the
+  // caption in the app. The copy isn't awaited, so navigator.share() still
+  // runs inside the tap (iOS refuses a share once the gesture has expired).
+  if (text) copyTextToClipboard(text);
   if (navigator.canShare && navigator.canShare({ files })) {
     try {
-      await navigator.share({ files, text, title: text || files[0].name });
+      await navigator.share({ files });
       return "shared";
     } catch (err) {
       if (err && err.name === "AbortError") return "cancelled";
@@ -24658,8 +24665,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.17.1";
-const APP_BUILD = "2026-12-23 01:14";
+const APP_VERSION = "2.17.2";
+const APP_BUILD = "2026-12-23 16:24";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -25584,7 +25591,7 @@ function App() {
     try{
       const result=await shareImageWithCaption(file, shareText);
       if(result==="cancelled") return; // keep the sheet open so they can retry
-      showToast(result==="shared"?"Caption copied -- pick Facebook to post":"Caption copied & photo saved -- open Facebook to post");
+      showToast(result==="shared"?"Caption copied -- paste it into your post":"Photo saved & caption copied -- open your app to post");
       closeShare();
     }catch(err){
       console.error("[LensAI] Share failed:", err);
@@ -25944,11 +25951,11 @@ return (React.createElement("div",{role:"main",style:{display:"flex",flexDirecti
           aiStatus&&aiStatus!=="ok"&&React.createElement("div",{style:{fontSize:12,marginBottom:8,lineHeight:1.4,color:aiStatus==="loading"?"var(--muted)":"#fbbf24",display:"flex",alignItems:"center",gap:6}},aiStatus==="loading"?React.createElement(React.Fragment,null,React.createElement(Spin,null),"Analyzing photo content (food, objects)…"):aiStatus==="failed"?"Photo-content AI couldn't load on this network/CDN -- captions use basic tags. Location/landmark still works.":aiStatus==="inferfail"?"Photo-content AI loaded but couldn't analyze on this device -- using basic tags.":"Photo AI found no specific items in this photo -- using basic tags."),claude.bar,React.createElement("textarea",{value:shareText,onChange:e=>setShareText(e.target.value),rows:6,placeholder:"Write a caption...",style:{width:"100%",boxSizing:"border-box",background:"var(--surf)",border:"1px solid "+BORD,borderRadius:10,color:"var(--text)",fontSize:14,lineHeight:1.5,fontFamily:"inherit",padding:"10px 12px",resize:"vertical",marginBottom:10,maxHeight:"40vh",overflowY:"auto"}}),
           shareCaps.length>0&&React.createElement("div",{style:{fontSize:11,fontWeight:800,letterSpacing:"0.1em",textTransform:"uppercase",color:"var(--faint)",marginBottom:6}},"Suggestions -- tap to add (combine several)"),
           shareCaps.length>0&&React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:6,marginBottom:14}},shareCaps.map((c,i)=>{const sel=capSelected(c);return React.createElement("button",{key:i,onClick:()=>toggleCaption(c),style:{textAlign:"left",padding:"9px 12px",borderRadius:10,border:"1px solid "+(sel?"#9db2e8":BORD),background:sel?"rgba(59,89,152,0.18)":"var(--tint)",color:sel?"var(--text2)":"var(--text2)",fontSize:13,fontWeight:600,cursor:"pointer",fontFamily:"inherit",display:"flex",gap:8,alignItems:"flex-start",whiteSpace:"pre-wrap"}},React.createElement("span",{style:{flexShrink:0,width:16,height:16,borderRadius:4,border:"1px solid "+(sel?"#9db2e8":"var(--faint)"),background:sel?"#1877f2":"transparent",color:"#fff",fontSize:12,fontWeight:900,display:"flex",alignItems:"center",justifyContent:"center",marginTop:1}},sel?"✓":""),React.createElement("span",null,c));})),
-          React.createElement("div",{style:{fontSize:12,color:"var(--muted2)",lineHeight:1.5,marginBottom:8}},"Tap any suggestions to combine them. Facebook can't auto-fill the caption into its own post box, so you'll need to manually copy and paste it: tap Copy (or use the share sheet), pick Facebook, then long-press the post and Paste."),
+          React.createElement("div",{style:{fontSize:12,color:"var(--muted2)",lineHeight:1.5,marginBottom:8}},"Tap any suggestions to combine them. Save / Share copies the caption, then opens your phone's share sheet with the photo only: choose Save Image to keep it in Photos, or pick Instagram, Xiaohongshu (小红书), Facebook or any app -- then long-press the post's text box and Paste the caption."),
           React.createElement("div",{style:{fontSize:12,color:"var(--muted2)",lineHeight:1.5,marginBottom:12,fontStyle:"italic",background:"rgba(251,191,36,0.08)",border:"1px solid rgba(251,191,36,0.25)",borderRadius:8,padding:"7px 9px"}},"Note: captions are auto-generated for reference (from location, landmark data and on-device photo analysis) and may not exactly match the actual photo -- please review and edit before posting."),
           React.createElement("div",{style:{display:"flex",gap:8}},
             React.createElement("button",{onClick:copyCaption,style:{flexShrink:0,padding:"12px 14px",borderRadius:12,border:"1px solid "+BORD,background:shareCopied?"rgba(34,197,94,0.15)":"var(--tint)",color:shareCopied?"#86efac":"var(--text2)",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},shareCopied?"Copied ✓":((shareText||"").indexOf("\n\n")>=0?"Copy all":"Copy caption")),
-            React.createElement("button",{onClick:doShare,disabled:sharePreparing,style:{flex:1,padding:"12px",borderRadius:12,border:"none",background:sharePreparing?"rgba(24,119,242,0.4)":"#1877f2",color:"#fff",fontSize:14,fontWeight:800,cursor:sharePreparing?"wait":"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:8}},sharePreparing?React.createElement(React.Fragment,null,React.createElement(Spin,null),"Preparing…"):"Share"))
+            React.createElement("button",{onClick:doShare,disabled:sharePreparing,style:{flex:1,padding:"12px",borderRadius:12,border:"none",background:sharePreparing?"rgba(24,119,242,0.4)":"#1877f2",color:"#fff",fontSize:14,fontWeight:800,cursor:sharePreparing?"wait":"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:8}},sharePreparing?React.createElement(React.Fragment,null,React.createElement(Spin,null),"Preparing…"):"Save / Share photo"))
         )
       ),toast&&React.createElement("div",{style:{position:"fixed",top:"calc(env(safe-area-inset-top) + 66px)",left:16,right:16,display:"flex",justifyContent:"center",zIndex:100,pointerEvents:"none"}},React.createElement("div",{role:"status","aria-live":"polite",style:{background:"rgba(13,18,32,0.96)",color:"#f1f5f9",backdropFilter:"blur(12px)",WebkitBackdropFilter:"blur(12px)",border:"1px solid rgba(255,255,255,0.12)",borderRadius:20,padding:"8px 16px",fontSize:13,fontWeight:600,textAlign:"center",lineHeight:1.4,boxShadow:"0 6px 20px rgba(0,0,0,0.4)",animation:"dropIn 0.22s ease-out"}},toast))));
 }
@@ -27635,10 +27642,10 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
         aiStatus&&aiStatus!=="ok"&&React.createElement("div",{style:{fontSize:12,marginBottom:8,lineHeight:1.4,color:aiStatus==="loading"?"var(--muted)":"#fbbf24",display:"flex",alignItems:"center",gap:6}},aiStatus==="loading"?React.createElement(React.Fragment,null,React.createElement(Spin,null),"Analyzing photo content (food, objects)…"):aiStatus==="failed"?"Photo-content AI couldn't load on this network/CDN -- captions use basic tags. Location/landmark still works.":aiStatus==="inferfail"?"Photo-content AI loaded but couldn't analyze on this device -- using basic tags.":"Photo AI found no specific items in this photo -- using basic tags."),claude.bar,React.createElement("textarea",{value:shareText,onChange:e=>setShareText(e.target.value),rows:6,placeholder:"Write a caption...",style:{width:"100%",boxSizing:"border-box",background:"var(--surf)",border:"1px solid "+BORD,borderRadius:10,color:"var(--text)",fontSize:14,lineHeight:1.5,fontFamily:"inherit",padding:"10px 12px",resize:"vertical",marginBottom:10,maxHeight:"40vh",overflowY:"auto"}}),
         shareCaps.length>0&&React.createElement("div",{style:{fontSize:11,fontWeight:800,letterSpacing:"0.1em",textTransform:"uppercase",color:"var(--faint)",marginBottom:6}},"Suggestions -- tap to add (combine several)"),
         shareCaps.length>0&&React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:6,marginBottom:14}},shareCaps.map((c,i)=>{const sel=capSelected(c);return React.createElement("button",{key:i,onClick:()=>toggleCaption(c),style:{textAlign:"left",padding:"9px 12px",borderRadius:10,border:"1px solid "+(sel?"#9db2e8":BORD),background:sel?"rgba(59,89,152,0.18)":"var(--tint)",color:sel?"var(--text2)":"var(--text2)",fontSize:13,fontWeight:600,cursor:"pointer",fontFamily:"inherit",display:"flex",gap:8,alignItems:"flex-start",whiteSpace:"pre-wrap"}},React.createElement("span",{style:{flexShrink:0,width:16,height:16,borderRadius:4,border:"1px solid "+(sel?"#9db2e8":"var(--faint)"),background:sel?"#1877f2":"transparent",color:"#fff",fontSize:12,fontWeight:900,display:"flex",alignItems:"center",justifyContent:"center",marginTop:1}},sel?"✓":""),React.createElement("span",null,c));})),
-        React.createElement("div",{style:{fontSize:12,color:"var(--muted2)",lineHeight:1.5,marginBottom:12}},"Tap any suggestions to combine them. Facebook won't auto-fill the caption into its own post box, so it's copied to your clipboard -- after picking Facebook, long-press the post and Paste."),
+        React.createElement("div",{style:{fontSize:12,color:"var(--muted2)",lineHeight:1.5,marginBottom:12}},"Tap any suggestions to combine them. Save / Share copies the caption, then opens your phone's share sheet with the photos only: choose Save Image to keep it in Photos, or pick Instagram, Xiaohongshu (小红书), Facebook or any app -- then long-press the post's text box and Paste the caption."),
         React.createElement("div",{style:{display:"flex",gap:8}},
           React.createElement("button",{onClick:copyCaption,style:{flexShrink:0,padding:"12px 14px",borderRadius:12,border:"1px solid "+BORD,background:shareCopied?"rgba(34,197,94,0.15)":"var(--tint)",color:shareCopied?"#86efac":"var(--text2)",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},shareCopied?"Copied ✓":((shareText||"").indexOf("\n\n")>=0?"Copy all":"Copy caption")),
-          React.createElement("button",{onClick:doShare,disabled:sharePreparing,style:{flex:1,padding:"12px",borderRadius:12,border:"none",background:sharePreparing?"rgba(24,119,242,0.4)":"#1877f2",color:"#fff",fontSize:14,fontWeight:800,cursor:sharePreparing?"wait":"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:8}},sharePreparing?React.createElement(React.Fragment,null,React.createElement(Spin,null),"Preparing…"):"Share"))
+          React.createElement("button",{onClick:doShare,disabled:sharePreparing,style:{flex:1,padding:"12px",borderRadius:12,border:"none",background:sharePreparing?"rgba(24,119,242,0.4)":"#1877f2",color:"#fff",fontSize:14,fontWeight:800,cursor:sharePreparing?"wait":"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:8}},sharePreparing?React.createElement(React.Fragment,null,React.createElement(Spin,null),"Preparing…"):"Save / Share photo"))
       )
     ),
     collageOpen&&React.createElement(CollageAgent,{
