@@ -21561,13 +21561,25 @@ function buildClaudeAppPrompt(ctx) {
     if (lm.zhDescription) lines.push("- 简介: " + String(lm.zhDescription).replace(/\s+/g, " ").slice(0, 300));
   }
   if (v && v.name) lines.push("- Venue: " + v.name + (v.cuisine ? " (" + v.cuisine + ")" : ""));
-  if (scene) lines.push("- Scene: " + scene);
-  return "Write a social media post for " + (n > 1 ? "the " + n + " attached photos" : "the attached photo") + ".\n\n" +
-    "Style: informative, like a short travel-guide note -- what the place is, one or two notable facts (history, what it is known for), and what the photo shows. Natural and accurate, at most one or two emojis.\n\n" +
-    "Write it twice: in English, and in Simplified Chinese written naturally for Chinese readers (not a word-for-word translation). Each 2-4 sentences, under 600 characters, ending with 2-4 relevant hashtags.\n\n" +
-    "Search the web to confirm the place and pick up a notable fact. Don't invent names, dates or numbers; if you can't tell which place it is, write about the area and the photo instead." +
+  if (scene) lines.push("- Scene (LensAI's automatic guess, may be wrong): " + scene);
+  const st = ctx.stats;
+  if (st) {
+    const light = st.isNight ? "night / low light" : (st.warmSkyRatio || 0) > 0.08 ? "sunrise or sunset light" : st.hasSky ? "daylight, sky visible" : null;
+    if (light) lines.push("- Light: " + light);
+  }
+  const what = n > 1 ? "the " + n + " attached photos" : "the attached photo";
+  return "Write a social media post for " + what + ".\n\n" +
+    "First look closely at " + (n > 1 ? "the photos" : "the photo") + " and work out what " + (n > 1 ? "they really show" : "it really shows") + ". It can be anything: a landscape or city view, a building or street, an event or performance, people doing something, animals or plants, food and drink, a product, vehicle, artwork or other object, a room or interior. The photo itself comes first -- the LensAI details below are only hints.\n\n" +
+    "The post should:\n" +
+    "- Describe what is in the photo with concrete detail: the main subject and notable items, colours, light and mood, the time of day or season, and what is happening.\n" +
+    "- Add useful context about the subject: what the place, object, dish, species or event is, one or two interesting facts (history, how it is made or used, what it is known for), and a practical tip if it fits (best time to visit, how to get there, what to try or look out for).\n" +
+    (n > 1 ? "- Tell the photos as one story, mentioning what each one adds.\n" : "") +
+    "- For people, describe what they are doing; never guess who they are, their names, age or other personal details.\n\n" +
+    "Style: informative and natural, like a short travel or lifestyle note; at most one or two emojis.\n\n" +
+    "Write it twice: in English, and in Simplified Chinese written naturally for Chinese readers (not a word-for-word translation). Each 4-6 sentences, under 900 characters, ending with 3-5 relevant hashtags.\n\n" +
+    "Search the web to confirm names and facts. Don't invent names, dates, prices or numbers; if you can't tell exactly what or where something is, describe what you can see instead." +
     (lm && lm.nearby ? " The photographer was only NEAR the landmark -- say 'near', not 'at'." : "") + "\n\n" +
-    (lines.length ? "Details from LensAI:\n" + lines.join("\n") + "\n\n" : "") +
+    (lines.length ? "Details from LensAI (hints, may be incomplete):\n" + lines.join("\n") + "\n\n" : "") +
     "Reply with only the two posts: English first, then Chinese, separated by a blank line.";
 }
 
@@ -24665,7 +24677,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.17.2";
+const APP_VERSION = "2.18.0";
 const APP_BUILD = "2026-12-23 16:24";
 
 function App() {
@@ -25553,7 +25565,7 @@ function App() {
       }
       setLocLoading(false);
       runShareContentAI();
-      claude.run({scene, loc, landmark, venue, gps, photoCount:1});
+      claude.run({scene, loc, landmark, venue, gps, stats, photoCount:1});
       }finally{ releaseWakeLock(); }
     })();
   };
@@ -26012,7 +26024,7 @@ function ClaudeAppBar({ hint, onAsk, onPaste, onWeb }) {
     hint === "nopaste" ? "Couldn't read the clipboard -- long-press the caption box below and choose Paste." :
     hint === "web" ? "Opened Claude in the browser with the prompt filled in. Copy its reply, come back, and tap Paste reply." :
     hint ? "Prompt copied. In the share sheet pick Claude -- not in the first row? Swipe the app row left and tap More, then find Claude (tap Edit to add it to Favorites so it's first next time). If the text doesn't appear in Claude, paste it. Then copy Claude's reply, come back and tap Paste reply." :
-    "Uses your own Claude app & subscription: Claude sees the photo + the place details LensAI found, searches the web, and writes an English + Chinese post.";
+    "Uses your own Claude app & subscription: Claude looks at the photo -- a place, scene, event, object, food or anything else -- adds the place details LensAI found, searches the web, and writes a detailed English + Chinese post.";
   return React.createElement("div", { style: { marginBottom: 10, padding: "10px 12px", borderRadius: 12, border: "1px solid var(--accent)", background: "var(--accent-soft)", display: "flex", flexDirection: "column", gap: 8 } },
     React.createElement("div", { style: { fontSize: 13, fontWeight: 800, color: "var(--text)" } }, "✨ Write with Claude"),
     React.createElement("div", { style: { fontSize: 12, lineHeight: 1.45, color: "var(--text2)" } }, msg),
