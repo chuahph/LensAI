@@ -24683,8 +24683,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.18.1";
-const APP_BUILD = "2026-12-27 00:17";
+const APP_VERSION = "2.19.0";
+const APP_BUILD = "2026-12-27 00:26";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -26338,6 +26338,10 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   const [skipFlagged,setSkipFlagged]=useState(false);
   // Best shots: group look-alike photos, keep the best of each set.
   const [bestOnly,setBestOnly]=useState(false);
+  // Batch runs in two steps like the single-photo editor: "analyze" =
+  // corrections only (each photo analysed and fixed, no look), "enhance" =
+  // corrections + the chosen goal looks. Tracks what the current results are.
+  const [runMode,setRunMode]=useState(null);
   const [bestOverride,setBestOverride]=useState(()=>new Map()); // set id -> result index the user picked
   const [bestOpen,setBestOpen]=useState(null);                   // set id expanded in the grid
   const [zipping,setZipping]=useState(false);
@@ -26796,7 +26800,9 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   // whole array. Shared by the full "Run batch agent" pass (every index,
   // results reset first by the caller) and "Add photos" (only the newly
   // added indices, so previously analyzed photos are never redone).
-  const processIndices=async(fileList,indices)=>{
+  const goalsState=goals;
+  const processIndices=async(fileList,indices,goalList)=>{
+    const goals=goalList||goalsState;
     setProgressTotal(indices.length*goals.length);
     let done=0;
     _traceStart("enhance", { of: indices.length, goals: goals.join(",") });
@@ -26832,14 +26838,17 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
     _traceEnd();
   };
 
-  const run=async()=>{
-    if(!files.length||!goals.length||busy||overLimit) return;
+  const run=async(mode="enhance")=>{
+    if(!files.length||busy||overLimit) return;
+    const goalList=mode==="analyze"?["none"]:goals;
+    if(!goalList.length) return;
+    setRunMode(mode);
     setBusy(true); setProgress(0); setResults([]); setStage(null);
     setBestOverride(new Map()); setBestOpen(null);
     exitSelect(); // re-running rebuilds results -- drop any stale share selection
     acquireWakeLock(); // keep the screen (and so the tab) awake for the whole batch
     try {
-      await processIndices(files, files.map((_,i)=>i));
+      await processIndices(files, files.map((_,i)=>i), goalList);
     } finally {
       setStage(null);
       setBusy(false);
@@ -26853,11 +26862,13 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   // touch the existing results or the current share/collage selection,
   // since every prior index still points at the same file it always did.
   const addAndAnalyze=async(fileList,newIndices)=>{
-    if(!newIndices.length||!goals.length||busy) return;
+    if(!newIndices.length||busy) return;
+    const goalList=runMode==="analyze"?["none"]:goals;
+    if(!goalList.length) return;
     setBusy(true); setProgress(0); setStage(null);
     acquireWakeLock();
     try {
-      await processIndices(fileList, newIndices);
+      await processIndices(fileList, newIndices, goalList);
     } finally {
       setStage(null);
       setBusy(false);
@@ -27382,7 +27393,23 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
           React.createElement("input",{type:"checkbox",checked:bestOnly,onChange:e=>{ setBestOnly(e.target.checked); setBestOpen(null); },style:{width:20,height:20,accentColor:"var(--accent)",flexShrink:0}}),
           React.createElement("span",{style:{display:"flex",flexDirection:"column",gap:1}},React.createElement("span",{style:{fontSize:14,color:"var(--text2)"}},"Best shots only"),React.createElement("span",{style:{fontSize:12,color:"var(--muted2)"}},"Groups similar photos and keeps the sharpest, best-exposed one of each"))
         ),
-        React.createElement("button",{onClick:run,disabled:!files.length||!goals.length||busy||overLimit,style:{height:50,padding:"0 14px",borderRadius:14,border:(results.length&&!busy)?"1px solid "+BORD:"none",background:(!files.length||!goals.length||busy||overLimit)?"rgba(99,102,241,0.2)":results.length?"var(--tint)":"var(--accent)",boxShadow:(!files.length||!goals.length||busy||overLimit||results.length)?"none":"0 6px 18px rgba(99,102,241,0.3)",color:(results.length&&!busy)?"var(--text2)":"#fff",fontSize:15,fontWeight:700,cursor:(!files.length||!goals.length||busy||overLimit)?"not-allowed":"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:8}},busy?React.createElement(React.Fragment,null,React.createElement(Spin,null),"Processing "+progress+"/"+progressTotal+(stage?" • "+STAGE_LABELS[stage]:"")+"..."):React.createElement(React.Fragment,null,React.createElement(Icon,{name:"sparkle",size:18}),results.length?"Run again":files.length?"Enhance "+files.length+" photo"+(files.length>1?"s":""):"Run batch")),
+        (function(){
+          // Two steps, like the editor: Analyze (corrections only -- check
+          // what the AI fixed) then Enhance (corrections + the goal looks).
+          const n=files.length, pl=n>1?"s":"", off=!n||busy||overLimit;
+          if(busy) return React.createElement("button",{disabled:true,style:{height:50,padding:"0 14px",borderRadius:14,border:"none",background:"rgba(99,102,241,0.2)",color:"#fff",fontSize:15,fontWeight:700,cursor:"not-allowed",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:8}},
+            React.createElement(Spin,null),(runMode==="analyze"?"Analyzing ":"Enhancing ")+progress+"/"+progressTotal+(stage?" \u2022 "+STAGE_LABELS[stage]:"")+"...");
+          const analyzedNow=runMode==="analyze"&&results.length>0, enhancedNow=runMode==="enhance"&&results.length>0;
+          const base={height:50,padding:"0 10px",borderRadius:14,fontSize:15,fontWeight:800,fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:7,minWidth:0,whiteSpace:"nowrap",overflow:"hidden"};
+          return React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}},
+            React.createElement("button",{onClick:()=>run("analyze"),disabled:off,title:"Analyze each photo and apply its corrections only (exposure, colour, white balance, straightening) -- no look yet",
+              style:Object.assign({},base,{border:analyzedNow||enhancedNow?"1.5px solid var(--accent)":"none",background:off?"rgba(99,102,241,0.2)":analyzedNow||enhancedNow?"var(--surf)":"var(--accent)",color:off?"rgba(255,255,255,0.7)":analyzedNow||enhancedNow?"var(--accent-text)":"#fff",cursor:off?"not-allowed":"pointer",boxShadow:off||analyzedNow||enhancedNow?"none":"0 6px 18px rgba(99,102,241,0.3)"})},
+              React.createElement(Icon,{name:"wand",size:18}),React.createElement("span",{style:{overflow:"hidden",textOverflow:"ellipsis"}},analyzedNow?"Re-Analyze":n?"Analyze "+n:"Analyze")),
+            React.createElement("button",{onClick:()=>run("enhance"),disabled:off||!goals.length,title:"Corrections plus the goal look(s) you picked above",
+              style:Object.assign({},base,{border:"none",background:off||!goals.length?"rgba(124,58,237,0.25)":"linear-gradient(135deg,#7c3aed,#5154e3)",color:off||!goals.length?"rgba(255,255,255,0.7)":"#fff",cursor:off||!goals.length?"not-allowed":"pointer",boxShadow:off||!goals.length?"none":"0 6px 18px rgba(124,58,237,0.35)"})},
+              React.createElement(Icon,{name:"sparkle",size:18}),React.createElement("span",{style:{overflow:"hidden",textOverflow:"ellipsis"}},enhancedNow?"Enhanced \u2713":n?"Enhance "+n:"Enhance")));
+        })(),
+        !busy&&runMode==="analyze"&&results.length>0&&React.createElement("div",{style:{fontSize:12,color:"var(--muted2)",lineHeight:1.4,marginTop:-4}},"Analyzed: corrections only. Tap Enhance to add the look(s) picked in Goals."),
         busy&&progressTotal>0&&React.createElement("div",{role:"progressbar","aria-valuemin":0,"aria-valuemax":progressTotal,"aria-valuenow":progress,style:{height:4,borderRadius:2,background:"var(--tint)",overflow:"hidden",marginTop:-6}},React.createElement("div",{style:{height:"100%",width:Math.min(100,Math.max(4,(progress-1+(stage?0.5:0))/progressTotal*100))+"%",background:"linear-gradient(90deg,#6366f1,#a855f7)",transition:"width 0.4s ease"}})),
         results.length>0&&React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:6}},
           React.createElement("div",{style:{display:"flex",alignItems:"baseline",gap:8,marginTop:4}},React.createElement("div",{style:{fontSize:16,fontWeight:800,fontFamily:"'Space Grotesk',system-ui",color:"var(--text)"}},"Results"),React.createElement("div",{style:{fontSize:12,color:"var(--muted2)"}},busy?(doneCount+" ready so far"):zipping?("Saving"+(zipProgress.parts>1?" part "+zipProgress.part+" of "+zipProgress.parts:"")+" -- keep the screen on"):(doneCount+" ready"+(culledCount?" · "+culledCount+" skipped":"")))),
