@@ -19899,6 +19899,12 @@ function computeHDRAdj(baseAdj, presetId, stats) {
     if (m.hdrPop) m.hdrPop = Math.min(m.hdrPop, 0.35);
     m.hdrTone = Math.max(m.hdrTone || 0, 0.9);
   }
+  // A black-and-white photo has no colour to grade: a look's warmth / white
+  // balance / colour-tone shift would only tint it (Urban turned grey
+  // photos faintly blue). Keep whatever the correction itself set.
+  if (s && (s.avgSat || 0) < 2.5) {
+    for (const k of ["warmth", "whiteBalance", "colorTone", "wbTint"]) m[k] = (baseAdj && baseAdj[k]) || 0;
+  }
   return m;
 }
 
@@ -19927,6 +19933,23 @@ function computeHDRAdj(baseAdj, presetId, stats) {
 // in the main editor, so running a batch can't disturb in-progress
 // interactive edits.
 
+// PNG / WebP / GIF can carry transparency. Every render and the JPEG export
+// treated transparent pixels as black, so a sticker or a cut-out screenshot
+// came out dark with a black background. Formats that can be transparent
+// are flattened onto white (what photo viewers show) once, at decode time;
+// JPEG/HEIC photos are returned untouched.
+async function _flattenIfTransparent(file, bmp) {
+  const t = ((file && file.type) || "").toLowerCase(), n = ((file && file.name) || "").toLowerCase();
+  if (!/png|webp|gif/.test(t) && !/\.(png|webp|gif)$/.test(n)) return bmp;
+  try {
+    const c = document.createElement("canvas"); c.width = bmp.width; c.height = bmp.height;
+    const x = c.getContext("2d"); x.fillStyle = "#fff"; x.fillRect(0, 0, c.width, c.height); x.drawImage(bmp, 0, 0);
+    const out = await createImageBitmap(c);
+    if (typeof bmp.close === "function") bmp.close();
+    c.width = c.height = 0;
+    return out;
+  } catch (e) { return bmp; }
+}
 async function decodeAgent(file) {
   // createImageBitmap decodes natively (often off the main thread) straight
   // from the file's bytes -- no base64 round-trip, which on a large photo
@@ -19936,7 +19959,7 @@ async function decodeAgent(file) {
   // change. Falls back to the old FileReader/<img> path for the rare
   // browser/format combo createImageBitmap can't decode.
   if (typeof createImageBitmap === "function") {
-    try { return await createImageBitmap(file, { imageOrientation: "from-image" }); }
+    try { return await _flattenIfTransparent(file, await createImageBitmap(file, { imageOrientation: "from-image" })); }
     catch (err) { /* fall through */ }
   }
   const dataUrl = await new Promise((resolve, reject) => {
@@ -24710,7 +24733,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.19.1";
+const APP_VERSION = "2.19.2";
 const APP_BUILD = "2026-12-27 00:51";
 
 function App() {
