@@ -21575,7 +21575,13 @@ function buildClaudeAppPrompt(ctx) {
     "- Add useful context about the subject: what the place, object, dish, species or event is, one or two interesting facts (history, how it is made or used, what it is known for), and a practical tip if it fits (best time to visit, how to get there, what to try or look out for).\n" +
     (n > 1 ? "- Tell the photos as one story, mentioning what each one adds.\n" : "") +
     "- For people, describe what they are doing; never guess who they are, their names, age or other personal details.\n\n" +
-    "Style: informative and natural, like a short travel or lifestyle note; at most one or two emojis.\n\n" +
+    "Make it sound like a real person posting their own photo, not like A.I. or a travel brochure:\n" +
+    "- Write as the person who took the photo, in a relaxed first-person voice -- what you saw, noticed or felt there -- with the facts woven in naturally, the way you'd tell a friend. Keep personal touches to what the photo supports; don't make up experiences (what it tasted like, who you were with, how long you queued).\n" +
+    "- Flowing sentences only: no headings, bullet points, numbered lists, bold text or \"Title: ...\" lines, and no fixed template. Vary sentence length; a short, plain sentence now and then is fine.\n" +
+    "- Be specific and a little personal (a small detail you'd only notice being there, an honest opinion, a light touch of humour if it fits) rather than general praise.\n" +
+    "- Avoid typical A.I. phrasing: no \"nestled\", \"vibrant tapestry\", \"a testament to\", \"hidden gem\", \"must-visit\", \"boasts\", \"delve\", \"breathtaking\", \"whether you're... or...\", \"it's not just X, it's Y\", lists of three adjectives, or a summing-up last line. Don't open with a question or \"Discover\" / \"Imagine\", and go easy on dashes and exclamation marks.\n" +
+    "- At most one or two emojis in the whole post, and hashtags only at the very end.\n" +
+    "- The Chinese version should read like a real Xiaohongshu / WeChat post: casual, natural spoken Chinese, not 翻译腔, and without stock phrases such as 值得一提的是、总而言之、此外、不容错过、打卡圣地.\n\n" +
     "Write it twice: in English, and in Simplified Chinese written naturally for Chinese readers (not a word-for-word translation). Each 4-6 sentences, under 900 characters, ending with 3-5 relevant hashtags.\n\n" +
     "Search the web to confirm names and facts. Don't invent names, dates, prices or numbers; if you can't tell exactly what or where something is, describe what you can see instead." +
     (lm && lm.nearby ? " The photographer was only NEAR the landmark -- say 'near', not 'at'." : "") + "\n\n" +
@@ -24677,8 +24683,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.18.0";
-const APP_BUILD = "2026-12-25 15:19";
+const APP_VERSION = "2.18.1";
+const APP_BUILD = "2026-12-27 00:17";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
