@@ -21704,7 +21704,12 @@ function enhancementAgent(baseAdj, hdrId, stats) {
 // separate, on-demand step (fullRenderAgent below).
 async function renderAgent(data, adj, stats, crop, opts) {
   const processed = await processPixelsPreview(data, adj, stats);
-  let outCv = imageDataToCanvas(processed);
+  // Its own (preview-size) canvas, not the shared scratch one: batch
+  // rendering then needs no scratch lock and can overlap the next photo's
+  // decode + analysis, which does use the scratch canvases.
+  let outCv = document.createElement("canvas");
+  outCv.width = processed.width; outCv.height = processed.height;
+  outCv.getContext("2d").putImageData(processed, 0, 0);
   outCv = applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, crop });
   // Thumbnail drawn before this function returns -- imageDataToCanvas
   // hands back a shared scratch canvas that the next sequential batch
@@ -22802,9 +22807,12 @@ async function analyzeFileForBatch(file, onStage) {
   if (typeof image.close === "function") image.close();
   // What's in the photo (people / food / landscape / city) from the on-device
   // vision models; falls back to the colour heuristics when they're offline.
+  // The place lookup is a network round trip and the vision models run on
+  // the GPU: start the lookup first so the two overlap instead of queueing.
+  const locP = locationGroupAgent(file).catch(() => null);
   const stats = await visionRefineStats(stats0, previewData);
   const group = sceneSorterAgent(stats);
-  const origFolder = await locationGroupAgent(file);
+  const origFolder = await locP;
   note("cull");
   const cull = cullAgent(stats);
   // Capture time for the "shot moments apart" rule comes only from the
@@ -22815,6 +22823,25 @@ async function analyzeFileForBatch(file, onStage) {
   try { const ex = await readExifGpsAndDate(file); shotAt = _exifDateMs(ex && ex.dateTaken); } catch (e) {}
   let sig = null; try { sig = photoSignature(previewData, shotAt); } catch (e) {}
   return { previewData, stats, group, origFolder, cull, sig };
+}
+
+// Batch analysis reuse (see BatchAgent's analyzedCacheRef): keep the
+// analysis preview as a ~200-400KB JPEG instead of its 4MB of raw pixels.
+async function packAnalyzedForBatch(a) {
+  const pd = a.previewData, c = document.createElement("canvas");
+  c.width = pd.width; c.height = pd.height; c.getContext("2d").putImageData(pd, 0, 0);
+  const blob = await new Promise(res => c.toBlob(res, "image/jpeg", 0.95));
+  c.width = c.height = 0;
+  if (!blob) return null;
+  const { previewData, ...rest } = a;
+  return { blob, w: pd.width, h: pd.height, rest };
+}
+async function restoreAnalyzedForBatch(e) {
+  const bmp = await createImageBitmap(e.blob);
+  const c = document.createElement("canvas"); c.width = e.w; c.height = e.h;
+  const x = c.getContext("2d"); x.drawImage(bmp, 0, 0, e.w, e.h); if (bmp.close) bmp.close();
+  const previewData = x.getImageData(0, 0, e.w, e.h); c.width = c.height = 0;
+  return { ...e.rest, previewData };
 }
 
 async function batchProcessFile(file, goalId, onStage, opts, analyzed) {
@@ -24683,8 +24710,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.19.0";
-const APP_BUILD = "2026-12-27 00:26";
+const APP_VERSION = "2.19.1";
+const APP_BUILD = "2026-12-27 00:51";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -26801,27 +26828,46 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   // results reset first by the caller) and "Add photos" (only the newly
   // added indices, so previously analyzed photos are never redone).
   const goalsState=goals;
+  // What Analyze already worked out per photo (keyed by the File itself):
+  // the 1200px analysis preview as a compact JPEG plus its stats. Enhance
+  // (or a re-run) then skips re-decoding the full-size original, the
+  // analysis passes, vision models and place lookup -- the slow part.
+  const analyzedCacheRef=useRef(new WeakMap());
+  // Start downloading / warming the on-device vision models as soon as Batch
+  // opens: they used to load only when the first photo was analysed, which
+  // could hold that photo up for many seconds on a phone connection.
+  useEffect(()=>{ const t=setTimeout(()=>{ try { loadVisionModels(); } catch (e) {} },300); return ()=>clearTimeout(t); },[]);
   const processIndices=async(fileList,indices,goalList)=>{
     const goals=goalList||goalsState;
     setProgressTotal(indices.length*goals.length);
     let done=0;
     _traceStart("enhance", { of: indices.length, goals: goals.join(",") });
+    // Pipelined: while photo k renders (in the preview workers, off the
+    // main thread), photo k+1 is already being decoded and analysed. Only
+    // one full-size photo is ever decoded at a time (analysis holds the
+    // scratch lock); rendering works on the small preview only.
+    const analyzeOne=async(i)=>{
+      _trace({ step: "analyze", mb: +((fileList[i].size||0)/1048576).toFixed(1), type: fileList[i].type||"" });
+      const cached = analyzedCacheRef.current.get(fileList[i]);
+      if (cached) { try { return { analyzed: await restoreAnalyzedForBatch(cached) }; } catch (e) {} }
+      try {
+        const a = await withScratchLock(()=>analyzeFileForBatch(fileList[i], setStage));
+        const entry = await packAnalyzedForBatch(a).catch(()=>null);
+        if (entry) analyzedCacheRef.current.set(fileList[i], entry);
+        return { analyzed: a };
+      } catch (err) { return { analyzeErr: err }; }
+    };
+    let nextA = indices.length ? analyzeOne(indices[0]) : null;
     for(let k=0;k<indices.length;k++){
       const i=indices[k];
-      _trace({ photo: k+1, step: "analyze", mb: +((fileList[i].size||0)/1048576).toFixed(1), type: fileList[i].type||"" });
-      // decodeAgent/analysisAgent/locationGroupAgent (a reverse-geocode
-      // network call) are goal-independent -- run them once per photo
-      // here instead of once per goal below, so selecting multiple goals
-      // doesn't multiply decode time and network calls by goals.length.
-      let analyzed = null, analyzeErr = null;
-      try { analyzed = await withScratchLock(()=>analyzeFileForBatch(fileList[i], setStage)); }
-      catch(err) { analyzeErr = err; }
+      const { analyzed, analyzeErr } = await nextA;
+      nextA = k+1<indices.length ? analyzeOne(indices[k+1]) : null;
       for(let j=0;j<goals.length;j++){
         let item;
         try {
           if (analyzeErr) throw analyzeErr;
           _trace({ step: "enhance "+goals[j] });
-          item = {...await withScratchLock(()=>batchProcessFile(fileList[i], goals[j], setStage, {skipFlagged}, analyzed)), fileIndex:i, runGoal:goals[j]};
+          item = {...await batchProcessFile(fileList[i], goals[j], setStage, {skipFlagged}, analyzed), fileIndex:i, runGoal:goals[j]};
         }
         catch(err){
           console.error("[LensAI] Batch item failed:", fileList[i].name, goals[j], err);
