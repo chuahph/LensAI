@@ -24591,9 +24591,55 @@ if (!document.getElementById("lensai-css")) {
     // keeps most of the height.
     "@media (max-height:560px){.lx-ctl{flex-direction:row!important;align-items:center;padding:6px 12px!important}.lx-tools{grid-template-columns:repeat(4,44px)!important;gap:6px!important}.lx-tool{height:40px!important}.lx-tl{display:none}.lx-acts{flex:1;min-width:0}.lx-act{height:40px!important;font-size:14px!important}}",
     "@media (max-width:379px){.lx-hide-xs{display:none!important}.lx-hdr .lx-exp{padding:0!important;width:40px}}",
+    // ---- Home screen (no photo loaded) ----
+    // Aurora: three soft colour glows drifting slowly behind the content,
+    // plus a faint dot grid that fades out toward the edges.
+    ".lx-aurora{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:0}",
+    ".lx-aurora i{position:absolute;border-radius:50%;filter:blur(60px);opacity:var(--glow-a);will-change:transform}",
+    ".lx-aurora i:nth-child(1){width:340px;height:340px;left:-120px;top:-60px;background:#6366f1;animation:lxDrift1 22s ease-in-out infinite}",
+    ".lx-aurora i:nth-child(2){width:300px;height:300px;right:-130px;top:28%;background:#d946ef;animation:lxDrift2 26s ease-in-out infinite}",
+    ".lx-aurora i:nth-child(3){width:320px;height:320px;left:12%;bottom:-150px;background:#06b6d4;animation:lxDrift3 30s ease-in-out infinite}",
+    ".lx-aurora b{position:absolute;inset:0;background-image:radial-gradient(var(--dot) 1px,transparent 1.2px);background-size:22px 22px;-webkit-mask-image:radial-gradient(ellipse at 50% 42%,#000 10%,transparent 70%);mask-image:radial-gradient(ellipse at 50% 42%,#000 10%,transparent 70%)}",
+    "@keyframes lxDrift1{0%,100%{transform:translate(0,0)}50%{transform:translate(60px,50px)}}",
+    "@keyframes lxDrift2{0%,100%{transform:translate(0,0)}50%{transform:translate(-50px,40px)}}",
+    "@keyframes lxDrift3{0%,100%{transform:translate(0,0)}50%{transform:translate(40px,-45px)}}",
+    // Before/after hero: the vivid copy sweeps back and forth over the dull one.
+    ".lx-ba{position:relative;width:100%;aspect-ratio:16/9;border-radius:20px;overflow:hidden;box-shadow:0 18px 40px rgba(76,29,149,0.35),0 0 0 1px rgba(255,255,255,0.14);isolation:isolate}",
+    ".lx-ba>svg{position:absolute;inset:0;width:100%;height:100%;display:block}",
+    ".lx-ba .lx-dull{filter:saturate(0.25) brightness(0.78) contrast(0.8)}",
+    ".lx-ba .lx-vivid{animation:lxSweep 6s ease-in-out infinite}",
+    ".lx-ba .lx-bar{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:#fff;box-shadow:0 0 12px rgba(255,255,255,0.8);animation:lxBar 6s ease-in-out infinite}",
+    ".lx-ba .lx-bar::after{content:'';position:absolute;top:50%;left:50%;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,0.35)}",
+    ".lx-ba .lx-tag{position:absolute;top:10px;padding:3px 9px;border-radius:10px;font-size:10px;font-weight:800;letter-spacing:0.08em;color:#fff;background:rgba(0,0,0,0.45);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}",
+    "@keyframes lxSweep{0%,100%{clip-path:inset(0 0 0 72%)}50%{clip-path:inset(0 0 0 28%)}}",
+    "@keyframes lxBar{0%,100%{left:72%}50%{left:28%}}",
+    ".lx-feat{display:flex;align-items:center;gap:9px;padding:9px 10px;border-radius:14px;border:1px solid var(--bord);background:var(--glass);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);font-size:12px;font-weight:700;color:var(--text2)}",
+    ".lx-feat>span{display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:9px;flex-shrink:0}",
+    "@media (prefers-reduced-motion:reduce){.lx-aurora i,.lx-ba .lx-vivid,.lx-ba .lx-bar{animation:none!important}.lx-ba .lx-vivid{clip-path:inset(0 0 0 50%)}.lx-ba .lx-bar{left:50%}}",
+    // Short phones: drop the step strip so everything still fits.
+    "@media (max-height:700px){.lx-steps{display:none!important}.lx-home{gap:12px!important}}",
   ].join("");
   document.head.appendChild(el);
 }
+
+// Home-screen hero illustration: a stylised sunset lake scene, drawn twice
+// (one copy dulled with a CSS filter, the other vivid) for the animated
+// before/after sweep. Pure vector, so it costs nothing to load.
+const HOME_SCENE_SVG =
+  '<defs><linearGradient id="hsS" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1e3a8a"/><stop offset=".45" stop-color="#7c3aed"/><stop offset=".75" stop-color="#f472b6"/><stop offset="1" stop-color="#fb923c"/></linearGradient>' +
+  '<linearGradient id="hsW" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f97316"/><stop offset=".35" stop-color="#a855f7"/><stop offset="1" stop-color="#1e1b4b"/></linearGradient>' +
+  '<radialGradient id="hsSun" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#fff7ed"/><stop offset=".45" stop-color="#fde68a"/><stop offset="1" stop-color="#fb923c" stop-opacity="0"/></radialGradient></defs>' +
+  '<rect width="320" height="180" fill="url(#hsS)"/>' +
+  '<circle cx="214" cy="104" r="46" fill="url(#hsSun)"/><circle cx="214" cy="104" r="17" fill="#fffbeb"/>' +
+  '<g fill="#fff" opacity=".85"><circle cx="40" cy="22" r="1"/><circle cx="92" cy="14" r="1.2"/><circle cx="140" cy="30" r=".9"/><circle cx="268" cy="18" r="1.1"/><circle cx="300" cy="40" r=".8"/></g>' +
+  '<path d="M0 112 L44 72 L78 98 L122 52 L168 104 L196 88 L240 112 Z" fill="#4c1d95"/>' +
+  '<path d="M150 112 L206 66 L238 92 L270 60 L320 104 L320 112 Z" fill="#5b21b6"/>' +
+  '<path d="M0 112 L30 96 L64 108 L102 90 L140 112 Z" fill="#312e81"/>' +
+  '<rect y="112" width="320" height="68" fill="url(#hsW)"/>' +
+  '<g fill="#fde68a" opacity=".75"><rect x="196" y="118" width="36" height="2.5" rx="1.2"/><rect x="202" y="126" width="24" height="2" rx="1"/><rect x="207" y="134" width="14" height="1.6" rx=".8"/></g>' +
+  '<path d="M0 180 L0 150 Q40 138 84 150 T170 152 L170 180 Z" fill="#0f172a"/>' +
+  '<g fill="#0f172a"><path d="M30 150 l9 -34 l9 34z"/><path d="M50 152 l7 -24 l7 24z"/><path d="M270 156 l10 -40 l10 40z"/><path d="M292 158 l7 -26 l7 26z"/></g>' +
+  '<path d="M170 180 L170 156 Q240 146 320 160 L320 180 Z" fill="#0f172a"/>';
 
 // ============================================================
 // THEME / ICONS / EXPORT OPTIONS / MY PRESETS / ROTATE-FLIP
@@ -24855,8 +24901,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.21.0";
-const APP_BUILD = "2026-12-27 12:45";
+const APP_VERSION = "2.22.0";
+const APP_BUILD = "2026-12-27 12:52";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -26030,7 +26076,7 @@ return (React.createElement("div",{role:"main",style:{display:"flex",flexDirecti
                   item("theme",theme==="light"?"moon":"sun",theme==="light"?"Dark mode":"Light mode",toggleTheme),
                   item("close","power","Close LensAI",closeApp,{danger:true}),
                 ].filter(Boolean);
-              })())))),React.createElement("div",{ref:frameRef,style:{flex:1,display:"flex",alignItems:"center",justifyContent:"center",position:"relative",overflow:"hidden",background:"var(--stage)",cursor:!img?"pointer":"default",minHeight:0},onClick:!img?()=>fileRef.current&&fileRef.current.click():undefined},React.createElement("div",{ref:compareWrapRef,style:frameFit?{position:"relative",overflow:"hidden",display:img?"inline-block":"none",width:frameFit.w,height:frameFit.h}:{position:"relative",display:img?"inline-block":"none",maxWidth:"100%",maxHeight:"100%"}},React.createElement("canvas",{ref:canvasRef,style:canvasBoxStyle}),img&&splitOn&&renderSplit(),img&&viewMode&&React.createElement("div",{style:{position:"absolute",top:8,left:8,background:"rgba(0,0,0,0.6)",color:"#fff",fontSize:11,fontWeight:800,letterSpacing:"0.1em",padding:"3px 8px",borderRadius:6,pointerEvents:"none"}},viewMode==="original"?"ORIGINAL":viewMode==="analyzed"?"CORRECTION":"HDR"),img&&panel==="crop"&&React.createElement(TransformOverlay,{crop,setCrop,rotation:adj.rotation||0,onRotation:v=>setAdj(p=>({...p,rotation:v})),perspective:adj.perspective||0,onPerspective:v=>setAdj(p=>({...p,perspective:v})),hidden:!!viewMode||splitOn})),img&&analyzed&&!splitOn&&(function(){
+              })())))),React.createElement("div",{ref:frameRef,style:{flex:1,display:"flex",alignItems:"center",justifyContent:"center",position:"relative",overflow:"hidden",background:"var(--stage)",cursor:!img?"pointer":"default",minHeight:0},onClick:!img?()=>fileRef.current&&fileRef.current.click():undefined},!img&&React.createElement("div",{className:"lx-aurora","aria-hidden":true},React.createElement("i"),React.createElement("i"),React.createElement("i"),React.createElement("b")),React.createElement("div",{ref:compareWrapRef,style:frameFit?{position:"relative",overflow:"hidden",display:img?"inline-block":"none",width:frameFit.w,height:frameFit.h}:{position:"relative",display:img?"inline-block":"none",maxWidth:"100%",maxHeight:"100%"}},React.createElement("canvas",{ref:canvasRef,style:canvasBoxStyle}),img&&splitOn&&renderSplit(),img&&viewMode&&React.createElement("div",{style:{position:"absolute",top:8,left:8,background:"rgba(0,0,0,0.6)",color:"#fff",fontSize:11,fontWeight:800,letterSpacing:"0.1em",padding:"3px 8px",borderRadius:6,pointerEvents:"none"}},viewMode==="original"?"ORIGINAL":viewMode==="analyzed"?"CORRECTION":"HDR"),img&&panel==="crop"&&React.createElement(TransformOverlay,{crop,setCrop,rotation:adj.rotation||0,onRotation:v=>setAdj(p=>({...p,rotation:v})),perspective:adj.perspective||0,onPerspective:v=>setAdj(p=>({...p,perspective:v})),hidden:!!viewMode||splitOn})),img&&analyzed&&!splitOn&&(function(){
             // Segmented control: which version of the photo is on screen.
             // With no explicit choice the screen shows the latest edit, so
             // that segment is highlighted.
@@ -26039,11 +26085,12 @@ return (React.createElement("div",{role:"main",style:{display:"flex",flexDirecti
             return React.createElement("div",{role:"group","aria-label":"Photo view",style:{position:"absolute",bottom:12,left:"50%",transform:"translateX(-50%)",display:"flex",gap:2,padding:3,borderRadius:22,background:"rgba(10,12,20,0.72)",backdropFilter:"blur(10px)",WebkitBackdropFilter:"blur(10px)",border:"1px solid rgba(255,255,255,0.12)",zIndex:3,whiteSpace:"nowrap"}},
               seg("original","Original"),seg("analyzed","Correction"),hasEnhanced&&seg("enhanced","HDR"));
           })(),img&&React.createElement(ZoomChip,{zoom:pz.zoom,onReset:pz.reset}),!img&&(
-          React.createElement("div",{style:{display:"flex",flexDirection:"column",alignItems:"center",gap:16,animation:"fadeIn 0.4s"}},React.createElement("div",{style:{width:88,height:88,borderRadius:24,border:"1px solid rgba(129,140,248,0.28)",background:"linear-gradient(160deg,rgba(99,102,241,0.16),rgba(139,92,246,0.05))",boxShadow:"0 12px 32px rgba(99,102,241,0.16), inset 0 1px 0 var(--tint)",display:"flex",alignItems:"center",justifyContent:"center"}},React.createElement("div",{style:{width:38,height:30,border:"3px solid var(--accent-text)",borderRadius:6,position:"relative"}},React.createElement("div",{style:{position:"absolute",top:-7,left:"50%",transform:"translateX(-50%)",width:13,height:7,background:"var(--accent-text)",borderRadius:"3px 3px 0 0"}}),React.createElement("div",{style:{position:"absolute",top:"50%",left:"50%",transform:"translate(-50%,-50%)",width:13,height:13,borderRadius:"50%",border:"2px solid var(--accent-text)"}}))),React.createElement("div",{style:{textAlign:"center"}},React.createElement("p",{style:{fontWeight:800,fontSize:17,fontFamily:"'Space Grotesk',system-ui",color:"var(--text)",marginBottom:6}},"Make every photo look its best"),React.createElement("p",{style:{fontSize:13,color:"var(--muted2)",lineHeight:1.55,maxWidth:260,margin:"0 auto"}},"AI analysis, automatic correction and one-tap HDR looks -- all on your device.")),React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:10,width:"min(320px, calc(100vw - 48px))",marginTop:4}},
+          React.createElement("div",{className:"lx-home",style:{position:"relative",zIndex:1,display:"flex",flexDirection:"column",alignItems:"center",gap:16,animation:"fadeIn 0.4s"}},React.createElement("div",{className:"lx-ba",role:"img","aria-label":"Example: a dull photo becoming vivid after Enhance",style:{width:"min(320px, calc(100vw - 48px))"}},React.createElement("svg",{className:"lx-dull",viewBox:"0 0 320 180",preserveAspectRatio:"xMidYMid slice",dangerouslySetInnerHTML:{__html:HOME_SCENE_SVG}}),React.createElement("svg",{className:"lx-vivid",viewBox:"0 0 320 180",preserveAspectRatio:"xMidYMid slice",dangerouslySetInnerHTML:{__html:HOME_SCENE_SVG}}),React.createElement("div",{className:"lx-bar"}),React.createElement("span",{className:"lx-tag",style:{left:10}},"BEFORE"),React.createElement("span",{className:"lx-tag",style:{right:10,background:"linear-gradient(135deg,#6366f1,#a855f7)"}},"AFTER")),React.createElement("div",{style:{textAlign:"center"}},React.createElement("p",{style:{fontWeight:800,fontSize:20,letterSpacing:"-0.3px",fontFamily:"'Space Grotesk',system-ui",color:"var(--text)",marginBottom:6}},"Make every photo ",React.createElement("span",{style:{background:"var(--hl)",WebkitBackgroundClip:"text",backgroundClip:"text",color:"transparent"}},"look its best")),React.createElement("p",{style:{fontSize:13,color:"var(--muted2)",lineHeight:1.55,maxWidth:260,margin:"0 auto"}},"AI analysis, automatic correction and one-tap HDR looks -- all on your device.")),React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:10,width:"min(320px, calc(100vw - 48px))",marginTop:4}},
             React.createElement("button",{onClick:e=>{e.stopPropagation();fileRef.current&&fileRef.current.click();},style:{display:"flex",alignItems:"center",justifyContent:"center",gap:10,height:54,borderRadius:16,border:"none",background:"linear-gradient(135deg,#5154e3,#7c3aed)",boxShadow:"0 10px 26px rgba(99,102,241,0.38)",color:"#fff",fontSize:16,fontWeight:800,cursor:"pointer",fontFamily:"inherit"}},React.createElement(Icon,{name:"image",size:20}),"Load Photo"),
-            React.createElement("button",{onClick:e=>{e.stopPropagation();setBatchOpen(true);},style:{display:"flex",alignItems:"center",justifyContent:"center",gap:10,height:54,borderRadius:16,border:"1.5px solid var(--bord)",background:"var(--surf)",color:"var(--text)",fontSize:16,fontWeight:800,cursor:"pointer",fontFamily:"inherit",boxShadow:"0 2px 8px rgba(0,0,0,0.06)"}},React.createElement(Icon,{name:"layers",size:20}),"Batch Photos",React.createElement("span",{style:{fontSize:11,fontWeight:700,color:"var(--muted2)",marginLeft:2}},"up to "+BATCH_PHOTO_LIMIT)),
+            React.createElement("button",{onClick:e=>{e.stopPropagation();setBatchOpen(true);},style:{display:"flex",alignItems:"center",justifyContent:"center",gap:10,height:54,borderRadius:16,border:"1.5px solid var(--bord)",background:"var(--glass)",backdropFilter:"blur(12px)",WebkitBackdropFilter:"blur(12px)",color:"var(--text)",fontSize:16,fontWeight:800,cursor:"pointer",fontFamily:"inherit",boxShadow:"0 2px 8px rgba(0,0,0,0.06)"}},React.createElement(Icon,{name:"layers",size:20}),"Batch Photos",React.createElement("span",{style:{fontSize:11,fontWeight:700,color:"var(--muted2)",marginLeft:2}},"up to "+BATCH_PHOTO_LIMIT)),
             React.createElement("button",{onClick:e=>{e.stopPropagation();setPresetsOpen(true);},style:{alignSelf:"center",display:"flex",alignItems:"center",gap:6,height:36,padding:"0 12px",border:"none",background:"transparent",color:"var(--accent-text)",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},React.createElement(Icon,{name:"bookmark",size:16}),"My presets")),
-          React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,width:"min(320px, calc(100vw - 48px))"}},[["sparkle","Smart HDR"],["sun","Auto correction"],["image","Skin-safe colour"],["moon","Night & indoor"]].map(([ic,t])=>React.createElement("div",{key:t,style:{display:"flex",alignItems:"center",gap:8,padding:"10px 10px",borderRadius:12,border:"1px solid var(--bord)",background:"var(--tint)",fontSize:12,fontWeight:700,color:"var(--text2)"}},React.createElement("span",{style:{display:"flex",color:"var(--accent-text)"}},React.createElement(Icon,{name:ic,size:16})),t))))
+          React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,width:"min(320px, calc(100vw - 48px))"}},[["sparkle","Smart HDR","#f59e0b"],["sun","Auto correction","#06b6d4"],["image","Skin-safe colour","#ec4899"],["moon","Night & indoor","#8b5cf6"]].map(([ic,t,c])=>React.createElement("div",{key:t,className:"lx-feat"},React.createElement("span",{style:{background:"linear-gradient(135deg,"+c+","+c+"bb)",color:"#fff",boxShadow:"0 4px 12px "+c+"55"}},React.createElement(Icon,{name:ic,size:16})),t))),
+          React.createElement("div",{className:"lx-steps",role:"list","aria-label":"How it works",style:{display:"flex",alignItems:"center",justifyContent:"center",gap:6,flexWrap:"wrap",fontSize:11,fontWeight:700,color:"var(--muted2)"}},["Load","Analyze","Enhance","Save"].map((t,k)=>React.createElement(React.Fragment,{key:t},k>0&&React.createElement("span",{"aria-hidden":true,style:{opacity:0.5}},"›"),React.createElement("span",{role:"listitem",style:{display:"flex",alignItems:"center",gap:5}},React.createElement("span",{style:{display:"inline-flex",alignItems:"center",justifyContent:"center",width:18,height:18,borderRadius:"50%",fontSize:10,fontWeight:800,color:"#fff",background:"linear-gradient(135deg,#6366f1,#a855f7)"}},k+1),t)))))
         ),img&&panel!=="crop"&&(
           React.createElement("div",{style:{position:"absolute",top:10,left:"50%",transform:"translateX(-50%)",display:"flex",flexDirection:"column",alignItems:"center",gap:5,zIndex:3}},autoHDR&&autoPre&&(
               React.createElement("div",{style:{background:"rgba(6,8,15,0.88)",backdropFilter:"blur(10px)",WebkitBackdropFilter:"blur(10px)",border:"1px solid "+autoPre.color+"55",borderRadius:18,padding:"5px 6px 5px 11px",display:"flex",alignItems:"center",gap:6,whiteSpace:"nowrap",boxShadow:"0 4px 14px rgba(0,0,0,0.35)"}},React.createElement("div",{style:{width:6,height:6,borderRadius:"50%",background:autoPre.color}}),React.createElement("span",{style:{fontSize:12,fontWeight:700,color:autoPre.color}},"Auto HDR: ",autoPre.label),analyzed&&analysis&&React.createElement("button",{onClick:()=>{clearTimeout(modalAutoCloseRef.current);setModal(true);},title:"Open photo analysis","aria-label":"Score "+analysis.overallScore+" out of 100, open photo analysis",style:{background:"rgba(99,102,241,0.28)",color:"#c7d2fe",border:"none",fontSize:12,fontWeight:800,padding:"3px 8px",borderRadius:9,cursor:"pointer",fontFamily:"inherit"}},analysis.overallScore,"/100"))
@@ -28737,6 +28784,8 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
     --tint: rgba(255,255,255,0.05); --bord: rgba(255,255,255,0.09); --hover: #182030;
     --stage: radial-gradient(circle at 50% 38%, rgba(99,102,241,0.14), rgba(2,4,8,0.98) 55%, #020408 100%);
     --shadow: 0 4px 16px rgba(0,0,0,0.3);
+    --glow-a: 0.32; --dot: rgba(255,255,255,0.07); --glass: rgba(255,255,255,0.045);
+    --hl: linear-gradient(135deg,#a5b4fc,#f0abfc 55%,#67e8f9);
   }
   :root[data-theme="light"] {
     color-scheme: light;
@@ -28746,6 +28795,8 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
     --tint: rgba(15,23,42,0.045); --bord: rgba(15,23,42,0.12); --hover: #e8eaf2;
     --stage: radial-gradient(circle at 50% 38%, rgba(99,102,241,0.10), #e7e9f0 60%, #dfe2ea 100%);
     --shadow: 0 2px 10px rgba(15,23,42,0.08);
+    --glow-a: 0.22; --dot: rgba(15,23,42,0.07); --glass: rgba(255,255,255,0.62);
+    --hl: linear-gradient(135deg,#4338ca,#a21caf 55%,#0e7490);
   }
   html, body {
     margin: 0;
