@@ -21863,11 +21863,32 @@ async function renderFullFromData(data, adj, stats, crop) {
 }
 
 async function fullRenderAgent(file, adj, stats, crop) {
-  if (_isMobileDevice() && !(adj.dehaze > 0)) {
-    const cv = await renderCanvasLeanFromBitmap(await decodeAgent(file), adj, stats, crop);
-    const blob = await new Promise(resolve => cv.toBlob(resolve, "image/jpeg", 0.92));
-    _freeCanvas(cv);
-    return blob;
+  if (_isMobileDevice()) {
+    // Phones: strip-by-strip on the warm worker pool (several cores, same
+    // memory discipline as the single-photo Save) for photos up to 30MP;
+    // bigger ones keep the one-strip-at-a-time path. Used by batch
+    // Download / Save, which previously processed every photo on ONE core.
+    const bm = await decodeAgent(file);
+    if (bm.width * bm.height <= 30e6) {
+      let cv = null;
+      try { cv = await renderCanvasBandsParallel(bm, adj, stats); } catch (e) { cv = null; }
+      if (cv) {
+        if (crop && (crop.x > 0 || crop.y > 0 || crop.w < 1 || crop.h < 1)) cv = applyGeometryToCanvas(cv, { crop });
+        const blob = await new Promise(resolve => cv.toBlob(resolve, "image/jpeg", 0.92));
+        _freeCanvas(cv);
+        if (blob) return blob;
+      }
+    }
+    if (!(adj.dehaze > 0)) {
+      // renderCanvasBandsParallel closes the bitmap once it has drawn it.
+      const src = (bm.width && bm.height) ? bm : await decodeAgent(file);
+      let cv;
+      try { cv = await renderCanvasLeanFromBitmap(src, adj, stats, crop); }
+      catch (e) { cv = await renderCanvasLeanFromBitmap(await decodeAgent(file), adj, stats, crop); }
+      const blob = await new Promise(resolve => cv.toBlob(resolve, "image/jpeg", 0.92));
+      _freeCanvas(cv);
+      return blob;
+    }
   }
   const data = await decodeFullRes(file);
   return renderFullFromData(data, adj, stats, crop);
@@ -23321,7 +23342,7 @@ function _getPreviewPool() {
   if (_previewPoolIdle) { clearTimeout(_previewPoolIdle); _previewPoolIdle = null; }
   if (!_previewPool) {
     const cores = Math.max(1, (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2);
-    const n = Math.max(2, Math.min(cores, 4));
+    const n = Math.max(2, Math.min(cores, _isMobileDevice() ? 3 : 4)); // phones: one worker fewer to hold in memory
     try { _previewPool = makeRenderPool(n); if (_previewPool) _previewPool.size = n; } catch (e) { _previewPool = null; }
   }
   return _previewPool;
@@ -23558,18 +23579,22 @@ async function renderCanvasBandsParallel(image, adj, stats) {
   if (h > FULL_MAX) { w = Math.round(w * FULL_MAX / h); h = FULL_MAX; }
   ({ w, h } = _fitCanvasArea(w, h));
   const cores = Math.max(1, (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2);
-  const lanes = Math.max(1, Math.min(3, cores - 1));
-  if (lanes < 2) return null;
-  let pool = null;
-  try { pool = makeRenderPool(lanes); } catch (e) { pool = null; }
+  // The shared preview pool: already started and JIT-warm, so a full-size
+  // save no longer pays a fresh set of workers' start-up and cold
+  // (unoptimised) first bands for every single photo.
+  const pool = _getPreviewPool();
   if (!pool) return null;
+  const lanes = Math.max(1, Math.min(pool.size || 2, _isMobileDevice() ? 2 : 3, cores));
+  if (lanes < 2) { _parkPreviewPool(); return null; }
   const src = _getScratch("A", w, h), sctx = src.getContext("2d");
   sctx.drawImage(image, 0, 0, w, h);
   // The decoded bitmap (~190MB at 48MP) is spent once drawn.
   if (typeof image.close === "function") image.close();
   const dst = _getScratch("B", w, h), dctx = dst.getContext("2d");
   try {
-    const H = TILE_HALO_ROWS, band = 512;
+    // Phones: 256-row strips -- each in-flight strip costs ~32 bytes/pixel of
+    // worker working memory, and 2-3 run at once.
+    const H = TILE_HALO_ROWS, band = _isMobileDevice() ? 256 : 512;
     let atm = null;
     if (adj.dehaze > 0) {
       const tb = new Array(26).fill(0), ts = new Array(26).fill(null).map(() => [0, 0, 0]);
@@ -23594,9 +23619,9 @@ async function renderCanvasBandsParallel(image, adj, stats) {
     };
     await Promise.all(Array.from({ length: lanes }, lane));
   } catch (e) {
-    pool.close(); return null;
+    _parkPreviewPool(); return null;
   }
-  pool.close();
+  _parkPreviewPool();
   // Canvas A (the original) is no longer needed; free its backing store
   // before the geometry canvases are made.
   src.width = src.height = 1; _scratchA = null;
@@ -23749,11 +23774,30 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
     const huge = image.width * image.height > PREFETCH_MAX_PX;
     if (!huge && i + 1 < fileIndexes.length) nextBitmap = decodeAgent(files[fileIndexes[i + 1]]);
     const variants = byFile.get(fileIndex);
+    // Phones, one look per photo, up to 30MP: strip-by-strip on the warm
+    // worker pool (2-3 cores) instead of on the main thread alone -- the
+    // iPhone save queue / Download used to render every photo on one core.
+    if (_isMobileDevice() && variants.length === 1 && image.width * image.height <= 30e6) {
+      const r = variants[0];
+      let pCv = null;
+      try { pCv = await renderCanvasBandsParallel(image, r.adj, r.stats); } catch (e) { pCv = null; }
+      if (pCv) {
+        if (r.crop && (r.crop.x > 0 || r.crop.y > 0 || r.crop.w < 1 || r.crop.h < 1)) pCv = applyGeometryToCanvas(pCv, { crop: r.crop });
+        _trace({ step: "encode", out: pCv.width + "x" + pCv.height });
+        const enc = await encodeCanvas(pCv, zipPrefs);
+        _freeCanvas(pCv); _releaseScratch();
+        await new Promise(res => setTimeout(res, 0));
+        addZipEntry(r, asFiles ? enc.blob : new Uint8Array(await enc.blob.arrayBuffer()), enc.ext);
+        continue;
+      }
+    }
     // Phones, one look per photo (the usual case), no dehaze: lean in-canvas
     // render (see renderCanvasLeanFromBitmap) -- a third of the memory.
     if (_isMobileDevice() && variants.length === 1 && !(variants[0].adj.dehaze > 0)) {
       const r = variants[0];
-      const outCv = await renderCanvasLeanFromBitmap(image, r.adj, r.stats, r.crop);
+      // (a failed parallel attempt above has already closed the bitmap)
+      const src0 = (image.width && image.height) ? image : await decodeAgent(files[fileIndex]);
+      const outCv = await renderCanvasLeanFromBitmap(src0, r.adj, r.stats, r.crop);
       _trace({ step: "encode", out: outCv.width + "x" + outCv.height });
       const enc = await encodeCanvas(outCv, zipPrefs);
       _freeCanvas(outCv); _releaseScratch();
@@ -24769,8 +24813,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.20.0";
-const APP_BUILD = "2026-12-27 10:41";
+const APP_VERSION = "2.20.1";
+const APP_BUILD = "2026-12-27 11:18";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
