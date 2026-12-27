@@ -18770,6 +18770,7 @@ async function dehazePass(out, w, h, strength, precomputedAtm) {
 // MAIN PIXEL PROCESSOR
 // ============================================================
 async function processPixels(src, adj, imgStats, opts) {
+  let _ctK = NaN, _ctDen = 1; // contrast curve: per-call cache of tanh(k/2)
   // inPlace: mutate src.data directly instead of allocating a full second
   // copy of the pixel buffer. On a 48MP photo that buffer is ~192MB, so
   // skipping it is a big cut to peak memory -- the difference between a
@@ -19085,7 +19086,10 @@ async function processPixels(src, adj, imgStats, opts) {
       let nOut;
       if (t > 0) {
         const k = t * 4; // curve steepness; k->0 reduces to the identity
-        nOut = 0.5 + (Math.tanh(k*x) / Math.tanh(k*0.5)) * 0.5;
+        // tanh(k*0.5) is the same for every pixel: computed once per call
+        // (same value, so identical output) instead of once per pixel.
+        if (_ctK !== k) { _ctK = k; _ctDen = Math.tanh(k*0.5); }
+        nOut = 0.5 + (Math.tanh(k*x) / _ctDen) * 0.5;
       } else {
         nOut = 0.5 + x * (1 + t * 0.8);
       }
@@ -19312,6 +19316,15 @@ async function processPixels(src, adj, imgStats, opts) {
         const l6=luma[pd-1], l7=luma[pd], l8=luma[pd+1];
         const bg = (l0+l1+l2+l3+l5+l6+l7+l8) / 8;   // neighbour average, excludes centre
         if (bg > 90) continue;             // dark regions only
+        // Exact early-out: the pixel is only changed when |centre - median|
+        // >= 6. The median (5th smallest of 9) is > lo iff at most 4 values
+        // are <= lo, and < hi iff at most 4 are >= hi; the centre itself is
+        // never <= lo or >= hi, so count the 8 neighbours. When both hold the
+        // full sort below could not change anything, so skip it.
+        const lo = lumC - 6, hi = lumC + 6;
+        const nLo = (l0<=lo)+(l1<=lo)+(l2<=lo)+(l3<=lo)+(l5<=lo)+(l6<=lo)+(l7<=lo)+(l8<=lo);
+        const nHi = (l0>=hi)+(l1>=hi)+(l2>=hi)+(l3>=hi)+(l5>=hi)+(l6>=hi)+(l7>=hi)+(l8>=hi);
+        if (nLo <= 4 && nHi <= 4) continue;
         const idx = p0*4;
         // insertion-sort 9 values, take the median
         L[0]=l0;L[1]=l1;L[2]=l2;L[3]=l3;L[4]=lumC;L[5]=l5;L[6]=l6;L[7]=l7;L[8]=l8;
@@ -23588,8 +23601,16 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop) {
   // with the same single full-size canvas of memory.
   // Over ~30MP on a phone (48MP shots) the second in-flight strip's worker
   // memory would push the page toward iOS's limit: those stay on one thread.
-  const pool = (w * h > 30e6 && _isMobileDevice()) ? null : _getPreviewPool();
-  const lanes = pool ? 2 : 1;
+  // Strips are small (a few MB each) and only the one canvas is full-size,
+  // so running a strip on every pool worker adds little memory -- measured
+  // the same peak for a 48MP photo with or without the pool.
+  const pool = _getPreviewPool();
+  // Leave two cores free (main thread + the browser/encoder): 3 strips at
+  // once on 6-core iPhones, 2 on 4-core devices (measured: a 3rd lane on 4
+  // cores just contends and runs slower).
+  const cores = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 4;
+  const lanes = pool ? Math.max(1, Math.min(pool.size || 2, Math.max(2, cores - 2))) : 1;
+  _lastSaveTiming.cores = lanes;
   const slices = new Array(jobs.length), runs = new Array(jobs.length);
   let nextRead = 0;
   const readUpTo = (j) => {
@@ -23689,6 +23710,9 @@ async function renderCanvasBandsParallel(image, adj, stats) {
   return applyGeometryToCanvas(dst, { rotation: adj.rotation, perspective: adj.perspective });
 }
 
+// Where the last phone save spent its time, shown on the batch Save card so
+// a slow save can be diagnosed from a screenshot.
+const _lastSaveTiming = { mp: 0, cores: 0, decode: 0, render: 0, encode: 0 };
 async function exportOrganizeAgent(results, files, onProgress, asFiles) {
   const usable = results.filter(r => !r.error && !r.culled && r.adj);
   const byFile = new Map();
@@ -23829,6 +23853,7 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
   for (let i = 0; i < fileIndexes.length; i++) {
     const fileIndex = fileIndexes[i];
     _trace({ step: "decode", item: i + 1, items: fileIndexes.length, mb: +((files[fileIndex] && files[fileIndex].size || 0) / 1048576).toFixed(1) });
+    const tD = performance.now();
     const image = nextBitmap ? await nextBitmap : await decodeAgent(files[fileIndexes[i]]);
     nextBitmap = null;
     _trace({ step: "render", px: image.width + "x" + image.height });
@@ -23839,9 +23864,12 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
     // render (see renderCanvasLeanFromBitmap) -- a third of the memory.
     if (_isMobileDevice() && variants.length === 1) {
       const r = variants[0];
+      const tR = performance.now(), mp = image.width * image.height / 1e6;
       const outCv = await renderCanvasLeanFromBitmap(image, r.adj, r.stats, r.crop);
       _trace({ step: "encode", out: outCv.width + "x" + outCv.height });
+      const tE = performance.now();
       const enc = await encodeCanvas(outCv, zipPrefs);
+      Object.assign(_lastSaveTiming, { mp, decode: tR - tD, render: tE - tR, encode: performance.now() - tE });
       _freeCanvas(outCv); _releaseScratch();
       await new Promise(res => setTimeout(res, 0));
       addZipEntry(r, asFiles ? enc.blob : new Uint8Array(await enc.blob.arrayBuffer()), enc.ext);
@@ -24950,7 +24978,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.22.2";
+const APP_VERSION = "2.22.3";
 const APP_BUILD = "2026-12-27 16:06";
 
 function App() {
@@ -27771,6 +27799,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
               React.createElement("div",{style:{fontSize:12,fontWeight:700,color:"var(--accent-text)",whiteSpace:"nowrap"}},status)),
             !sr.doneAll&&React.createElement("div",{style:{height:4,borderRadius:2,background:"var(--tint)",overflow:"hidden"}},React.createElement("div",{style:{height:"100%",width:Math.max(4,sr.prepared/sr.total*100)+"%",background:"var(--accent)",transition:"width 0.4s ease"}})),
             React.createElement("div",{style:{fontSize:12,color:"var(--muted2)",lineHeight:1.4}},hint),
+            _lastSaveTiming.mp>0&&React.createElement("div",{style:{fontSize:11,color:"var(--muted2)",fontVariantNumeric:"tabular-nums"}},"Last photo: "+Math.round(_lastSaveTiming.mp)+" MP \u00b7 "+_lastSaveTiming.cores+" core"+(_lastSaveTiming.cores===1?"":"s")+" \u00b7 read "+(_lastSaveTiming.decode/1000).toFixed(1)+"s \u00b7 process "+(_lastSaveTiming.render/1000).toFixed(1)+"s \u00b7 save "+(_lastSaveTiming.encode/1000).toFixed(1)+"s"),
             React.createElement("div",{style:{display:"grid",gridTemplateColumns:"2fr 1fr",gap:8}},
               React.createElement("button",{onClick:saveReadyNow,disabled:!n||sr.sharing,style:{height:42,borderRadius:12,border:"none",background:n&&!sr.sharing?"var(--accent)":"var(--tint)",color:n&&!sr.sharing?"#fff":"var(--faint)",fontSize:14,fontWeight:800,cursor:n&&!sr.sharing?"pointer":"not-allowed",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:6}},React.createElement(Icon,{name:"download",size:16}),n?"Save "+n+" photo"+pl(n):"Waiting..."),
               React.createElement("button",{onClick:stopSaveQueue,style:{height:42,borderRadius:12,border:"1px solid "+BORD,background:"var(--tint)",color:"var(--text2)",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},"Cancel")));
