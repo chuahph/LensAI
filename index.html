@@ -17931,7 +17931,7 @@ function analyzeImage(data) {
   // blueSkyCount tracks the real-blue-dominance signal on its own so
   // callers that specifically need "is there an actual outdoor sky here"
   // (not just "is there a bright neutral patch") can ask for that instead.
-  let skyCount=0, skyR=0, skyG=0, skyB=0, skyN=0, blueSkyCount=0;
+  let skyCount=0, skyR=0, skyG=0, skyB=0, skyN=0, blueSkyCount=0, daySkyCount=0;
   // topSkyCount: bright blue-OR-cyan pixels in the top 40% of the frame.
   // isBlueSky below demands blue above green, which misses the paler, cyan-
   // leaning skies (and sea) common in real landscape photos.
@@ -17959,6 +17959,8 @@ function analyzeImage(data) {
         if (hue>=175 && hue<250) topSkyCount++;
       }
       if (isBlueSky) blueSkyCount++;
+      // Daylight blue: a lit blue sky is bright; a blue-hour / dusk sky is not.
+      if (isBlueSky && lum>85 && b>110) daySkyCount++;
       if (lum>90 && lum<250 && r-b>30 && r>=g && g>b) warmSkyCount++;
       if (((x|y)&1)===0 && x>3 && x<w-3 && y>3) {
         let rl=0, mn=255, mx=0, allB=true;
@@ -18097,7 +18099,11 @@ function analyzeImage(data) {
   // merely UNDERexposed photo is dark all the way up: its brightest channel
   // (maxP999) stops well short of white. Those are exposure mistakes to fix
   // in full, not a night mood to preserve, so they don't count as night.
-  const isNight=maxP999>=185 && (lumAvg<55 || (lumMedian<42 && pctShadow>50)
+  // A real patch of bright, daylight-blue sky means it is daytime, however
+  // dark the shaded street, arcade or forest below it is -- such photos
+  // (deep shade under a sunny sky) were being given the Night look.
+  const daySkyRatio=daySkyCount/(w*h*0.55);
+  const isNight=daySkyRatio<0.04 && maxP999>=185 && (lumAvg<55 || (lumMedian<42 && pctShadow>50)
     || (lumAvg<100 && pctShadow>42 && blackPoint<10 && !hasBigFace && centerSat<0.35));
 
   // Every other scene is scored on independent evidence and the strongest
@@ -21864,31 +21870,13 @@ async function renderFullFromData(data, adj, stats, crop) {
 
 async function fullRenderAgent(file, adj, stats, crop) {
   if (_isMobileDevice()) {
-    // Phones: strip-by-strip on the warm worker pool (several cores, same
-    // memory discipline as the single-photo Save) for photos up to 30MP;
-    // bigger ones keep the one-strip-at-a-time path. Used by batch
-    // Download / Save, which previously processed every photo on ONE core.
-    const bm = await decodeAgent(file);
-    if (bm.width * bm.height <= 30e6) {
-      let cv = null;
-      try { cv = await renderCanvasBandsParallel(bm, adj, stats); } catch (e) { cv = null; }
-      if (cv) {
-        if (crop && (crop.x > 0 || crop.y > 0 || crop.w < 1 || crop.h < 1)) cv = applyGeometryToCanvas(cv, { crop });
-        const blob = await new Promise(resolve => cv.toBlob(resolve, "image/jpeg", 0.92));
-        _freeCanvas(cv);
-        if (blob) return blob;
-      }
-    }
-    if (!(adj.dehaze > 0)) {
-      // renderCanvasBandsParallel closes the bitmap once it has drawn it.
-      const src = (bm.width && bm.height) ? bm : await decodeAgent(file);
-      let cv;
-      try { cv = await renderCanvasLeanFromBitmap(src, adj, stats, crop); }
-      catch (e) { cv = await renderCanvasLeanFromBitmap(await decodeAgent(file), adj, stats, crop); }
-      const blob = await new Promise(resolve => cv.toBlob(resolve, "image/jpeg", 0.92));
-      _freeCanvas(cv);
-      return blob;
-    }
+    // Phones: strip-by-strip in one full-size canvas, 2 strips at a time on
+    // the warm worker pool (renderCanvasLeanFromBitmap) -- any size, Dehaze
+    // included. Used by batch Download / Save.
+    const cv = await renderCanvasLeanFromBitmap(await decodeAgent(file), adj, stats, crop);
+    const blob = await new Promise(resolve => cv.toBlob(resolve, "image/jpeg", 0.92));
+    _freeCanvas(cv);
+    return blob;
   }
   const data = await decodeFullRes(file);
   return renderFullFromData(data, adj, stats, crop);
@@ -23546,18 +23534,58 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop) {
   ctx.drawImage(image, 0, 0, w, h);
   if (typeof image.close === "function") image.close();
   const H = TILE_HALO_ROWS, row = w * 4, band = Math.max(256, H * 8);
-  let prevTail = null; // ORIGINAL rows just above the next band's core
-  for (let cs = 0; cs < h; cs += band) {
-    const ce = Math.min(h, cs + band), ss = Math.max(0, cs - H), se = Math.min(h, ce + H);
-    const fresh = ctx.getImageData(0, cs, w, se - cs).data; // original rows [cs, se)
-    let slice;
-    if (cs > 0) { slice = new Uint8ClampedArray((se - ss) * row); slice.set(prevTail, 0); slice.set(fresh, (cs - ss) * row); }
-    else slice = fresh;
-    prevTail = ce < h ? fresh.slice((Math.max(0, ce - H) - cs) * row, (ce - cs) * row) : null;
-    const r = await processPixels(new ImageData(slice, w, se - ss), adj, stats,
-      { inPlace: true, rowOffset: ss, trueHeight: h });
-    ctx.putImageData(new ImageData(r.data.slice((cs - ss) * row, (ce - ss) * row), w, ce - cs), 0, cs);
+  // Dehaze's one whole-image statistic, summed over the ORIGINAL rows first
+  // (identical to a single full-image scan).
+  let atm = null;
+  if (adj.dehaze > 0) {
+    const tb = new Array(26).fill(0), ts = new Array(26).fill(null).map(() => [0, 0, 0]);
+    for (let y = 0; y < h; y += band) {
+      const bh = Math.min(band, h - y), d = ctx.getImageData(0, y, w, bh).data;
+      const { atmBuckets, atmBucketSums } = await dehazeAtmScan(d, w, bh);
+      for (let k = 0; k < 26; k++) { tb[k] += atmBuckets[k]; ts[k][0] += atmBucketSums[k][0]; ts[k][1] += atmBucketSums[k][1]; ts[k][2] += atmBucketSums[k][2]; }
+    }
+    atm = dehazeAtmFromBuckets(tb, ts);
   }
+  const jobs = [];
+  for (let cs = 0; cs < h; cs += band) jobs.push(cs);
+  // Strips go to the warm preview workers, 2 at a time (main thread alone
+  // when no worker is available). Each strip's rows are read from the canvas
+  // BEFORE the strip above it is written back, so every strip still sees the
+  // original pixels in its halo -- pixel-identical to doing them one by one,
+  // with the same single full-size canvas of memory.
+  // Over ~30MP on a phone (48MP shots) the second in-flight strip's worker
+  // memory would push the page toward iOS's limit: those stay on one thread.
+  const pool = (w * h > 30e6 && _isMobileDevice()) ? null : _getPreviewPool();
+  const lanes = pool ? 2 : 1;
+  const slices = new Array(jobs.length), runs = new Array(jobs.length);
+  let nextRead = 0;
+  const readUpTo = (j) => {
+    while (nextRead <= j && nextRead < jobs.length) {
+      const cs = jobs[nextRead], ce = Math.min(h, cs + band), ss = Math.max(0, cs - H), se = Math.min(h, ce + H);
+      const data = ctx.getImageData(0, ss, w, se - ss).data;
+      slices[nextRead] = { cs, ce, ss, se, data };
+      const k = nextRead;
+      // The worker gets a copy; the original strip stays here so a failed
+      // worker run can be redone on the main thread with the same input.
+      runs[k] = pool
+        ? pool.run(data.slice().buffer, w, se - ss, adj, stats, atm, ss, h).then(buf => new Uint8ClampedArray(buf))
+            .catch(async () => (await processPixels(new ImageData(slices[k].data, w, se - ss), adj, stats, { inPlace: true, precomputedDehazeAtm: atm, rowOffset: ss, trueHeight: h })).data)
+        : null;
+      nextRead++;
+    }
+  };
+  try {
+    for (let j = 0; j < jobs.length; j++) {
+      readUpTo(j + lanes);           // keep `lanes` strips running ahead
+      const { cs, ce, ss, se } = slices[j];
+      let out;
+      if (pool) out = await runs[j];
+      else out = (await processPixels(new ImageData(slices[j].data, w, se - ss), adj, stats, { inPlace: true, precomputedDehazeAtm: atm, rowOffset: ss, trueHeight: h })).data;
+      slices[j] = null; runs[j] = null;
+      // Strip j+1 was read above, so overwriting strip j's rows is safe.
+      ctx.putImageData(new ImageData(out.slice((cs - ss) * row, (ce - ss) * row), w, ce - cs), 0, cs);
+    }
+  } finally { if (pool) _parkPreviewPool(); }
   _releasePixelScratch();
   return applyGeometryToCanvas(cv, { rotation: adj.rotation, perspective: adj.perspective, crop });
 }
@@ -23774,30 +23802,11 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
     const huge = image.width * image.height > PREFETCH_MAX_PX;
     if (!huge && i + 1 < fileIndexes.length) nextBitmap = decodeAgent(files[fileIndexes[i + 1]]);
     const variants = byFile.get(fileIndex);
-    // Phones, one look per photo, up to 30MP: strip-by-strip on the warm
-    // worker pool (2-3 cores) instead of on the main thread alone -- the
-    // iPhone save queue / Download used to render every photo on one core.
-    if (_isMobileDevice() && variants.length === 1 && image.width * image.height <= 30e6) {
-      const r = variants[0];
-      let pCv = null;
-      try { pCv = await renderCanvasBandsParallel(image, r.adj, r.stats); } catch (e) { pCv = null; }
-      if (pCv) {
-        if (r.crop && (r.crop.x > 0 || r.crop.y > 0 || r.crop.w < 1 || r.crop.h < 1)) pCv = applyGeometryToCanvas(pCv, { crop: r.crop });
-        _trace({ step: "encode", out: pCv.width + "x" + pCv.height });
-        const enc = await encodeCanvas(pCv, zipPrefs);
-        _freeCanvas(pCv); _releaseScratch();
-        await new Promise(res => setTimeout(res, 0));
-        addZipEntry(r, asFiles ? enc.blob : new Uint8Array(await enc.blob.arrayBuffer()), enc.ext);
-        continue;
-      }
-    }
     // Phones, one look per photo (the usual case), no dehaze: lean in-canvas
     // render (see renderCanvasLeanFromBitmap) -- a third of the memory.
-    if (_isMobileDevice() && variants.length === 1 && !(variants[0].adj.dehaze > 0)) {
+    if (_isMobileDevice() && variants.length === 1) {
       const r = variants[0];
-      // (a failed parallel attempt above has already closed the bitmap)
-      const src0 = (image.width && image.height) ? image : await decodeAgent(files[fileIndex]);
-      const outCv = await renderCanvasLeanFromBitmap(src0, r.adj, r.stats, r.crop);
+      const outCv = await renderCanvasLeanFromBitmap(image, r.adj, r.stats, r.crop);
       _trace({ step: "encode", out: outCv.width + "x" + outCv.height });
       const enc = await encodeCanvas(outCv, zipPrefs);
       _freeCanvas(outCv); _releaseScratch();
@@ -24813,8 +24822,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.20.1";
-const APP_BUILD = "2026-12-27 11:18";
+const APP_VERSION = "2.20.2";
+const APP_BUILD = "2026-12-27 12:10";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -25380,25 +25389,10 @@ function App() {
       // full render). Dehaze needs one whole-photo statistic first, so photos
       // with Dehaze use the banded variant that computes it up front.
       if (_isMobileDevice() && srcFileRef.current) {
-        const bm0 = await decodeAgent(srcFileRef.current);
-        // Up to ~30MP (12-24MP phone photos): multi-core bands, fast. Bigger
-        // (48MP): the single-thread lean render -- slower, but its peak
-        // (~0.6GB at 48MP vs ~0.86GB) keeps clear of the phone's limit.
-        const bigPhoto = bm0.width * bm0.height > 30e6;
-        exportCv = bigPhoto ? null : await renderCanvasBandsParallel(bm0, exportAdj, srcStats);
-        if (!exportCv) {
-          // Big photo, or workers unavailable/failed: single-threaded, low-memory.
-          let bm = bm0;
-          if (!bigPhoto) { try { if (typeof bm0.close === "function") bm0.close(); } catch (e) {} bm = await decodeAgent(srcFileRef.current); }
-          if (!(exportAdj.dehaze > 0)) {
-            exportCv = await renderCanvasLeanFromBitmap(bm, exportAdj, srcStats, null);
-          } else {
-          const data = drawFullResFromBitmap(bm);
-          const pr = await processPixelsBanded(data, exportAdj, srcStats);
-          _releasePixelScratch();
-          exportCv = applyGeometryToCanvas(imageDataToCanvas(pr), { rotation: exportAdj.rotation, perspective: exportAdj.perspective });
-          }
-        }
+        // Strip-by-strip in one full-size canvas, 2 strips at a time on the
+        // warm worker pool -- multi-core at every size (48MP included) with
+        // the low-memory footprint; Dehaze included.
+        exportCv = await renderCanvasLeanFromBitmap(await decodeAgent(srcFileRef.current), exportAdj, srcStats, null);
         await new Promise(r=>setTimeout(r,0));
       } else {
       let srcData, freshDecode = true;
