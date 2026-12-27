@@ -23601,15 +23601,12 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop) {
   // with the same single full-size canvas of memory.
   // Over ~30MP on a phone (48MP shots) the second in-flight strip's worker
   // memory would push the page toward iOS's limit: those stay on one thread.
-  // Strips are small (a few MB each) and only the one canvas is full-size,
-  // so running a strip on every pool worker adds little memory -- measured
-  // the same peak for a 48MP photo with or without the pool.
-  const pool = _getPreviewPool();
-  // Leave two cores free (main thread + the browser/encoder): 3 strips at
-  // once on 6-core iPhones, 2 on 4-core devices (measured: a 3rd lane on 4
-  // cores just contends and runs slower).
-  const cores = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 4;
-  const lanes = pool ? Math.max(1, Math.min(pool.size || 2, Math.max(2, cores - 2))) : 1;
+  // Phones: 2 strips at a time, and photos over 30MP stay on one core.
+  // v2.22.3 tried 3 strips and the pool for 48MP: fine on a desktop test
+  // machine, but on a real iPhone saves went from ~28s to 50s+ per photo
+  // (most likely memory pressure), so this is back to the proven setting.
+  const pool = (w * h > 30e6 && _isMobileDevice()) ? null : _getPreviewPool();
+  const lanes = pool ? 2 : 1;
   _lastSaveTiming.cores = lanes;
   const slices = new Array(jobs.length), runs = new Array(jobs.length);
   let nextRead = 0;
@@ -24978,8 +24975,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.22.3";
-const APP_BUILD = "2026-12-27 22:51";
+const APP_VERSION = "2.22.4";
+const APP_BUILD = "2026-12-28 00:46";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
