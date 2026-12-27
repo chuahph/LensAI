@@ -23569,11 +23569,20 @@ async function processPixelsBanded(src, adj, imgStats) {
 // a 24/48MP batch export finishing and the iPhone tab being killed.
 // Dehaze needs a whole-image scan first, so callers use the regular path
 // for it (it's only on when the user sets the slider).
-async function renderCanvasLeanFromBitmap(image, adj, stats, crop) {
+async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim) {
   const FULL_MAX = 12000;
   let w = image.width, h = image.height;
   if (w > FULL_MAX) { h = Math.round(h * FULL_MAX / w); w = FULL_MAX; }
   if (h > FULL_MAX) { w = Math.round(w * FULL_MAX / h); h = FULL_MAX; }
+  // Saving at a smaller size (Large / Social): shrink BEFORE processing, so
+  // only the pixels that end up in the file are processed -- a 49MP photo
+  // saved at 2048px is ~15x less work. Sized so the cropped area's long edge
+  // still reaches maxDim; encodeCanvas' final cap trims any remainder.
+  if (maxDim > 0) {
+    const cw = crop ? crop.w || 1 : 1, ch = crop ? crop.h || 1 : 1;
+    const need = maxDim / Math.max(w * cw, h * ch);
+    if (need < 1) { w = Math.max(1, Math.round(w * need)); h = Math.max(1, Math.round(h * need)); }
+  }
   ({ w, h } = _fitCanvasArea(w, h));
   const cv = _getScratch("A", w, h);
   const ctx = cv.getContext("2d");
@@ -23862,7 +23871,7 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
     if (_isMobileDevice() && variants.length === 1) {
       const r = variants[0];
       const tR = performance.now(), mp = image.width * image.height / 1e6;
-      const outCv = await renderCanvasLeanFromBitmap(image, r.adj, r.stats, r.crop);
+      const outCv = await renderCanvasLeanFromBitmap(image, r.adj, r.stats, r.crop, zipPrefs.maxDim);
       _trace({ step: "encode", out: outCv.width + "x" + outCv.height });
       const tE = performance.now();
       const enc = await encodeCanvas(outCv, zipPrefs);
@@ -24975,8 +24984,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.22.4";
-const APP_BUILD = "2026-12-28 00:46";
+const APP_VERSION = "2.23.0";
+const APP_BUILD = "2026-12-28 06:55";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -25545,7 +25554,7 @@ function App() {
         // Strip-by-strip in one full-size canvas, 2 strips at a time on the
         // warm worker pool -- multi-core at every size (48MP included) with
         // the low-memory footprint; Dehaze included.
-        exportCv = await renderCanvasLeanFromBitmap(await decodeAgent(srcFileRef.current), exportAdj, srcStats, null);
+        exportCv = await renderCanvasLeanFromBitmap(await decodeAgent(srcFileRef.current), exportAdj, srcStats, null, (prefs || DEFAULT_EXPORT).maxDim);
         await new Promise(r=>setTimeout(r,0));
       } else {
       let srcData, freshDecode = true;
@@ -26574,6 +26583,11 @@ function TileImg({ src, style, onClick, title }) {
 
 function BatchAgent({onClose,onCloseApp,initialGoals}){
   const fileInputRef=useRef(null);
+  // Save size for batch Download/Save (same setting as the Export sheet's
+  // size + "use for Batch"). Smaller sizes are processed at that size, so
+  // they save several times faster than full-size big photos.
+  const [saveSize,setSaveSizeState]=useState(()=>{ const p=loadExportPrefs(); return p.batch?p.maxDim:0; });
+  const setSaveSize=(v)=>{ setSaveSizeState(v); const p=loadExportPrefs(); saveExportPrefs({...p,maxDim:v,batch:v>0?true:p.batch}); };
   const folderInputRef=useRef(null);
   const addFileInputRef=useRef(null);
   const [files,setFiles]=useState([]);
@@ -27714,6 +27728,10 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
         busy&&progressTotal>0&&React.createElement("div",{role:"progressbar","aria-valuemin":0,"aria-valuemax":progressTotal,"aria-valuenow":progress,style:{height:4,borderRadius:2,background:"var(--tint)",overflow:"hidden",marginTop:-6}},React.createElement("div",{style:{height:"100%",width:Math.min(100,Math.max(4,(progress-1+(stage?0.5:0))/progressTotal*100))+"%",background:"linear-gradient(90deg,#6366f1,#a855f7)",transition:"width 0.4s ease"}})),
         results.length>0&&React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:6}},
           React.createElement("div",{style:{display:"flex",alignItems:"baseline",gap:8,marginTop:4}},React.createElement("div",{style:{fontSize:16,fontWeight:800,fontFamily:"'Space Grotesk',system-ui",color:"var(--text)"}},"Results"),React.createElement("div",{style:{fontSize:12,color:"var(--muted2)"}},busy?(doneCount+" ready so far"):zipping?("Saving"+(zipProgress.parts>1?" part "+zipProgress.part+" of "+zipProgress.parts:"")+" -- keep the screen on"):(doneCount+" ready"+(culledCount?" · "+culledCount+" skipped":"")))),
+          !busy&&doneCount>0&&React.createElement("div",{role:"radiogroup","aria-label":"Save size",style:{display:"flex",alignItems:"center",gap:6,flexWrap:"wrap"}},
+            React.createElement("span",{style:{fontSize:12,fontWeight:700,color:"var(--muted2)",marginRight:2}},"Save size"),
+            [[0,"Full"],[2048,"Large 2048px"],[1080,"Social 1080px"]].map(([v,l])=>{ const on=saveSize===v; return React.createElement("button",{key:v,role:"radio","aria-checked":on,onClick:()=>setSaveSize(v),style:{height:32,padding:"0 11px",borderRadius:16,border:"1.5px solid "+(on?"var(--accent)":"var(--bord)"),background:on?"var(--accent-soft)":"var(--surf)",color:on?"var(--accent-text)":"var(--text2)",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},l); }),
+            saveSize>0&&React.createElement("span",{style:{fontSize:11,color:"var(--muted2)"}},"saves much faster")),
           !busy&&doneCount>0&&(function(){
             // One button style, three clear states (the old pale-on-pale
             // colours read as "disabled" even when they worked):
