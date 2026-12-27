@@ -23614,12 +23614,22 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim) {
   // v2.22.3 tried 3 strips and the pool for 48MP: fine on a desktop test
   // machine, but on a real iPhone saves went from ~28s to 50s+ per photo
   // (most likely memory pressure), so this is back to the proven setting.
-  const pool = (w * h > 30e6 && _isMobileDevice()) ? null : _getPreviewPool();
+  const big = w * h > 30e6 && _isMobileDevice();
+  // Big phone photos (48MP): "main + helper". The main thread processes
+  // strips itself, exactly as the single-threaded path did, while ONE pool
+  // worker takes strips in parallel whenever it is free -- whoever is free
+  // grabs the next strip. Only one worker's memory is in play, and the main
+  // thread never waits on the helper, so it cannot be slower than main
+  // alone (v2.22.3 handed every 48MP strip to 3 workers and saves got ~2x
+  // slower on a real iPhone).
+  const hybrid = (big || (typeof window !== "undefined" && window.__lxForceHybrid)) && !!_getPreviewPool();
+  const pool = hybrid ? _getPreviewPool() : big ? null : _getPreviewPool();
   const lanes = pool ? 2 : 1;
-  _lastSaveTiming.cores = lanes;
+  _lastSaveTiming.cores = lanes; _lastSaveTiming.split = null;
   const slices = new Array(jobs.length), runs = new Array(jobs.length);
   let nextRead = 0;
-  const readUpTo = (j) => {
+  const procMain = async (k) => { const sl = slices[k]; return (await processPixels(new ImageData(sl.data, w, sl.se - sl.ss), adj, stats, { inPlace: true, precomputedDehazeAtm: atm, rowOffset: sl.ss, trueHeight: h })).data; };
+  const readUpTo = (j, startRuns) => {
     while (nextRead <= j && nextRead < jobs.length) {
       const cs = jobs[nextRead], ce = Math.min(h, cs + band), ss = Math.max(0, cs - H), se = Math.min(h, ce + H);
       const data = ctx.getImageData(0, ss, w, se - ss).data;
@@ -23627,23 +23637,58 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim) {
       const k = nextRead;
       // The worker gets a copy; the original strip stays here so a failed
       // worker run can be redone on the main thread with the same input.
-      runs[k] = pool
+      runs[k] = (pool && startRuns)
         ? pool.run(data.slice().buffer, w, se - ss, adj, stats, atm, ss, h).then(buf => new Uint8ClampedArray(buf))
-            .catch(async () => (await processPixels(new ImageData(slices[k].data, w, se - ss), adj, stats, { inPlace: true, precomputedDehazeAtm: atm, rowOffset: ss, trueHeight: h })).data)
+            .catch(() => procMain(k))
         : null;
       nextRead++;
     }
   };
+  const writeStrip = (j, out) => {
+    const { cs, ce, ss } = slices[j];
+    slices[j] = null; runs[j] = null;
+    ctx.putImageData(new ImageData(out.slice((cs - ss) * row, (ce - ss) * row), w, ce - cs), 0, cs);
+  };
   try {
-    for (let j = 0; j < jobs.length; j++) {
-      readUpTo(j + lanes);           // keep `lanes` strips running ahead
-      const { cs, ce, ss, se } = slices[j];
-      let out;
-      if (pool) out = await runs[j];
-      else out = (await processPixels(new ImageData(slices[j].data, w, se - ss), adj, stats, { inPlace: true, precomputedDehazeAtm: atm, rowOffset: ss, trueHeight: h })).data;
-      slices[j] = null; runs[j] = null;
-      // Strip j+1 was read above, so overwriting strip j's rows is safe.
-      ctx.putImageData(new ImageData(out.slice((cs - ss) * row, (ce - ss) * row), w, ce - cs), 0, cs);
+    if (hybrid) {
+      // Strips are taken in order; strip k+1 is always read before strip k
+      // is written (its halo overlaps k's rows), and finished strips are
+      // written back strictly in order. At most WINDOW strips are taken
+      // ahead of the oldest unwritten one, bounding the buffered results.
+      const WINDOW = 4, results = new Array(jobs.length);
+      let nextTake = 0, nextWrite = 0, nMain = 0, nHelper = 0, waiters = [];
+      const flush = () => {
+        while (nextWrite < jobs.length && results[nextWrite] && (nextWrite + 1 >= jobs.length || nextRead > nextWrite + 1)) {
+          writeStrip(nextWrite, results[nextWrite]); results[nextWrite] = null; nextWrite++;
+        }
+        const ws = waiters; waiters = []; ws.forEach(r => r());
+      };
+      const lane = async (isMain) => {
+        while (nextTake < jobs.length) {
+          if (nextTake - nextWrite >= WINDOW) { await new Promise(r => waiters.push(r)); continue; }
+          const k = nextTake++;
+          readUpTo(Math.min(jobs.length - 1, k + 1), false);
+          let out;
+          if (isMain) { out = await procMain(k); nMain++; }
+          else {
+            const sl = slices[k];
+            try { out = new Uint8ClampedArray(await pool.run(sl.data.slice().buffer, w, sl.se - sl.ss, adj, stats, atm, sl.ss, h)); nHelper++; }
+            catch (e) { out = await procMain(k); nMain++; }
+          }
+          results[k] = out;
+          flush();
+        }
+      };
+      await Promise.all([lane(true), lane(false)]);
+      flush();
+      _lastSaveTiming.split = [nMain, nHelper];
+    } else {
+      for (let j = 0; j < jobs.length; j++) {
+        readUpTo(j + lanes, true);     // keep `lanes` strips running ahead
+        const out = pool ? await runs[j] : await procMain(j);
+        // Strip j+1 was read above, so overwriting strip j's rows is safe.
+        writeStrip(j, out);
+      }
     }
   } finally { if (pool) _parkPreviewPool(); }
   _releasePixelScratch();
@@ -24801,6 +24846,7 @@ const EXPORT_FORMATS = {
 };
 const EXPORT_SIZES = [
   { id: 0,    label: "Full size", note: "Original pixels" },
+  { id: 4096, label: "High",      note: "4096 px long edge (~12MP)" },
   { id: 2048, label: "Large",     note: "2048 px long edge" },
   { id: 1080, label: "Social",    note: "1080 px long edge" },
 ];
@@ -24984,8 +25030,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.23.0";
-const APP_BUILD = "2026-12-28 06:55";
+const APP_VERSION = "2.24.0";
+const APP_BUILD = "2026-12-28 07:34";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -27730,7 +27776,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
           React.createElement("div",{style:{display:"flex",alignItems:"baseline",gap:8,marginTop:4}},React.createElement("div",{style:{fontSize:16,fontWeight:800,fontFamily:"'Space Grotesk',system-ui",color:"var(--text)"}},"Results"),React.createElement("div",{style:{fontSize:12,color:"var(--muted2)"}},busy?(doneCount+" ready so far"):zipping?("Saving"+(zipProgress.parts>1?" part "+zipProgress.part+" of "+zipProgress.parts:"")+" -- keep the screen on"):(doneCount+" ready"+(culledCount?" · "+culledCount+" skipped":"")))),
           !busy&&doneCount>0&&React.createElement("div",{role:"radiogroup","aria-label":"Save size",style:{display:"flex",alignItems:"center",gap:6,flexWrap:"wrap"}},
             React.createElement("span",{style:{fontSize:12,fontWeight:700,color:"var(--muted2)",marginRight:2}},"Save size"),
-            [[0,"Full"],[2048,"Large 2048px"],[1080,"Social 1080px"]].map(([v,l])=>{ const on=saveSize===v; return React.createElement("button",{key:v,role:"radio","aria-checked":on,onClick:()=>setSaveSize(v),style:{height:32,padding:"0 11px",borderRadius:16,border:"1.5px solid "+(on?"var(--accent)":"var(--bord)"),background:on?"var(--accent-soft)":"var(--surf)",color:on?"var(--accent-text)":"var(--text2)",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},l); }),
+            [[0,"Full"],[4096,"High 4096px"],[2048,"Large 2048px"],[1080,"Social 1080px"]].map(([v,l])=>{ const on=saveSize===v; return React.createElement("button",{key:v,role:"radio","aria-checked":on,onClick:()=>setSaveSize(v),style:{height:32,padding:"0 11px",borderRadius:16,border:"1.5px solid "+(on?"var(--accent)":"var(--bord)"),background:on?"var(--accent-soft)":"var(--surf)",color:on?"var(--accent-text)":"var(--text2)",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},l); }),
             saveSize>0&&React.createElement("span",{style:{fontSize:11,color:"var(--muted2)"}},"saves much faster")),
           !busy&&doneCount>0&&(function(){
             // One button style, three clear states (the old pale-on-pale
@@ -27814,7 +27860,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
               React.createElement("div",{style:{fontSize:12,fontWeight:700,color:"var(--accent-text)",whiteSpace:"nowrap"}},status)),
             !sr.doneAll&&React.createElement("div",{style:{height:4,borderRadius:2,background:"var(--tint)",overflow:"hidden"}},React.createElement("div",{style:{height:"100%",width:Math.max(4,sr.prepared/sr.total*100)+"%",background:"var(--accent)",transition:"width 0.4s ease"}})),
             React.createElement("div",{style:{fontSize:12,color:"var(--muted2)",lineHeight:1.4}},hint),
-            _lastSaveTiming.mp>0&&React.createElement("div",{style:{fontSize:11,color:"var(--muted2)",fontVariantNumeric:"tabular-nums"}},"Last photo: "+Math.round(_lastSaveTiming.mp)+" MP \u00b7 "+_lastSaveTiming.cores+" core"+(_lastSaveTiming.cores===1?"":"s")+" \u00b7 read "+(_lastSaveTiming.decode/1000).toFixed(1)+"s \u00b7 process "+(_lastSaveTiming.render/1000).toFixed(1)+"s \u00b7 save "+(_lastSaveTiming.encode/1000).toFixed(1)+"s"),
+            _lastSaveTiming.mp>0&&React.createElement("div",{style:{fontSize:11,color:"var(--muted2)",fontVariantNumeric:"tabular-nums"}},"Last photo: "+Math.round(_lastSaveTiming.mp)+" MP \u00b7 "+_lastSaveTiming.cores+" core"+(_lastSaveTiming.cores===1?"":"s")+(_lastSaveTiming.split?" ("+_lastSaveTiming.split[0]+"+"+_lastSaveTiming.split[1]+" strips)":"")+" \u00b7 read "+(_lastSaveTiming.decode/1000).toFixed(1)+"s \u00b7 process "+(_lastSaveTiming.render/1000).toFixed(1)+"s \u00b7 save "+(_lastSaveTiming.encode/1000).toFixed(1)+"s"),
             React.createElement("div",{style:{display:"grid",gridTemplateColumns:"2fr 1fr",gap:8}},
               React.createElement("button",{onClick:saveReadyNow,disabled:!n||sr.sharing,style:{height:42,borderRadius:12,border:"none",background:n&&!sr.sharing?"var(--accent)":"var(--tint)",color:n&&!sr.sharing?"#fff":"var(--faint)",fontSize:14,fontWeight:800,cursor:n&&!sr.sharing?"pointer":"not-allowed",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:6}},React.createElement(Icon,{name:"download",size:16}),n?"Save "+n+" photo"+pl(n):"Waiting..."),
               React.createElement("button",{onClick:stopSaveQueue,style:{height:42,borderRadius:12,border:"1px solid "+BORD,background:"var(--tint)",color:"var(--text2)",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},"Cancel")));
