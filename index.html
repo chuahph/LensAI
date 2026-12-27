@@ -24595,10 +24595,13 @@ if (!document.getElementById("lensai-css")) {
     // Aurora: three soft colour glows drifting slowly behind the content,
     // plus a faint dot grid that fades out toward the edges.
     ".lx-aurora{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:0}",
-    ".lx-aurora i{position:absolute;border-radius:50%;filter:blur(60px);opacity:var(--glow-a);will-change:transform}",
-    ".lx-aurora i:nth-child(1){width:340px;height:340px;left:-120px;top:-60px;background:#6366f1;animation:lxDrift1 22s ease-in-out infinite}",
-    ".lx-aurora i:nth-child(2){width:300px;height:300px;right:-130px;top:28%;background:#d946ef;animation:lxDrift2 26s ease-in-out infinite}",
-    ".lx-aurora i:nth-child(3){width:320px;height:320px;left:12%;bottom:-150px;background:#06b6d4;animation:lxDrift3 30s ease-in-out infinite}",
+    // Soft glows are radial gradients (no CSS blur filter) and only their
+    // transform animates, so the phone's compositor moves them without any
+    // repainting -- a live blur here measurably slowed photo processing.
+    ".lx-aurora i{position:absolute;border-radius:50%;opacity:var(--glow-a);will-change:transform}",
+    ".lx-aurora i:nth-child(1){width:520px;height:520px;left:-230px;top:-170px;background:radial-gradient(closest-side,#6366f1,rgba(99,102,241,0.35) 45%,transparent);animation:lxDrift1 22s ease-in-out infinite}",
+    ".lx-aurora i:nth-child(2){width:480px;height:480px;right:-240px;top:18%;background:radial-gradient(closest-side,#d946ef,rgba(217,70,239,0.35) 45%,transparent);animation:lxDrift2 26s ease-in-out infinite}",
+    ".lx-aurora i:nth-child(3){width:500px;height:500px;left:-40px;bottom:-260px;background:radial-gradient(closest-side,#06b6d4,rgba(6,182,212,0.35) 45%,transparent);animation:lxDrift3 30s ease-in-out infinite}",
     ".lx-aurora b{position:absolute;inset:0;background-image:radial-gradient(var(--dot) 1px,transparent 1.2px);background-size:22px 22px;-webkit-mask-image:radial-gradient(ellipse at 50% 42%,#000 10%,transparent 70%);mask-image:radial-gradient(ellipse at 50% 42%,#000 10%,transparent 70%)}",
     "@keyframes lxDrift1{0%,100%{transform:translate(0,0)}50%{transform:translate(60px,50px)}}",
     "@keyframes lxDrift2{0%,100%{transform:translate(0,0)}50%{transform:translate(-50px,40px)}}",
@@ -24607,15 +24610,27 @@ if (!document.getElementById("lensai-css")) {
     ".lx-ba{position:relative;width:100%;aspect-ratio:16/9;border-radius:20px;overflow:hidden;box-shadow:0 18px 40px rgba(76,29,149,0.35),0 0 0 1px rgba(255,255,255,0.14);isolation:isolate}",
     ".lx-ba>svg{position:absolute;inset:0;width:100%;height:100%;display:block}",
     ".lx-ba .lx-dull{filter:saturate(0.25) brightness(0.78) contrast(0.8)}",
-    ".lx-ba .lx-vivid{animation:lxSweep 6s ease-in-out infinite}",
-    ".lx-ba .lx-bar{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:#fff;box-shadow:0 0 12px rgba(255,255,255,0.8);animation:lxBar 6s ease-in-out infinite}",
+    // The sweep slides a clipping window right-to-left and counter-slides
+    // the vivid picture inside it, so it stays in place: transforms only,
+    // no per-frame repaint of the illustration.
+    ".lx-ba .lx-win{position:absolute;inset:0;overflow:hidden;will-change:transform;animation:lxWin 6s ease-in-out infinite}",
+    ".lx-ba .lx-win>svg{position:absolute;inset:0;width:100%;height:100%;display:block;will-change:transform;animation:lxWinIn 6s ease-in-out infinite}",
+    ".lx-ba .lx-barw{position:absolute;inset:0;pointer-events:none;will-change:transform;animation:lxWin 6s ease-in-out infinite}",
+    ".lx-ba .lx-bar{position:absolute;top:0;bottom:0;left:0;width:2px;margin-left:-1px;background:#fff;box-shadow:0 0 12px rgba(255,255,255,0.8)}",
     ".lx-ba .lx-bar::after{content:'';position:absolute;top:50%;left:50%;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,0.35)}",
     ".lx-ba .lx-tag{position:absolute;top:10px;padding:3px 9px;border-radius:10px;font-size:10px;font-weight:800;letter-spacing:0.08em;color:#fff;background:rgba(0,0,0,0.45);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}",
-    "@keyframes lxSweep{0%,100%{clip-path:inset(0 0 0 72%)}50%{clip-path:inset(0 0 0 28%)}}",
-    "@keyframes lxBar{0%,100%{left:72%}50%{left:28%}}",
+    "@keyframes lxWin{0%,100%{transform:translateX(72%)}50%{transform:translateX(28%)}}",
+    "@keyframes lxWinIn{0%,100%{transform:translateX(-72%)}50%{transform:translateX(-28%)}}",
     ".lx-feat{display:flex;align-items:center;gap:9px;padding:9px 10px;border-radius:14px;border:1px solid var(--bord);background:var(--glass);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);font-size:12px;font-weight:700;color:var(--text2)}",
     ".lx-feat>span{display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:9px;flex-shrink:0}",
-    "@media (prefers-reduced-motion:reduce){.lx-aurora i,.lx-ba .lx-vivid,.lx-ba .lx-bar{animation:none!important}.lx-ba .lx-vivid{clip-path:inset(0 0 0 50%)}.lx-ba .lx-bar{left:50%}}",
+    "@media (prefers-reduced-motion:reduce){.lx-aurora i,.lx-ba .lx-win,.lx-ba .lx-win>svg,.lx-ba .lx-barw{animation:none!important}.lx-ba .lx-win,.lx-ba .lx-barw{transform:translateX(50%)}.lx-ba .lx-win>svg{transform:translateX(-50%)}}",
+    // Anything covering the start screen (Batch, presets, menus) pauses it.
+    ".lx-still .lx-aurora i,.lx-still .lx-ba .lx-win,.lx-still .lx-ba .lx-win>svg,.lx-still .lx-ba .lx-barw{animation-play-state:paused!important}",
+    // iPhone home-screen app bug workaround (see _fixStandaloneViewport):
+    // stretch the app and full-screen overlays down to the real screen edge.
+    "html.lx-vgap,html.lx-vgap body{overflow:hidden}",
+    "html.lx-vgap #root{height:calc(100% + var(--vgap))}",
+    "html.lx-vgap [style*='position: fixed'][style*='inset: 0px']{bottom:calc(-1 * var(--vgap))!important}",
     // Short phones: drop the step strip so everything still fits.
     "@media (max-height:700px){.lx-steps{display:none!important}.lx-home{gap:12px!important}}",
   ].join("");
@@ -24640,6 +24655,40 @@ const HOME_SCENE_SVG =
   '<path d="M0 180 L0 150 Q40 138 84 150 T170 152 L170 180 Z" fill="#0f172a"/>' +
   '<g fill="#0f172a"><path d="M30 150 l9 -34 l9 34z"/><path d="M50 152 l7 -24 l7 24z"/><path d="M270 156 l10 -40 l10 40z"/><path d="M292 158 l7 -26 l7 26z"/></g>' +
   '<path d="M170 180 L170 156 Q240 146 320 160 L320 180 Z" fill="#0f172a"/>';
+
+// Some iPhones running LensAI from the Home Screen give the page a viewport
+// that is shorter than the screen by exactly the top safe-area inset (the
+// Dynamic Island band): fixed overlays and the app stop that far above the
+// bottom edge, leaving a bare strip there. Detect exactly that case (Home
+// Screen mode, and the shortfall matches the top inset) and publish it as
+// --vgap so the CSS above can stretch into the strip. Every other device
+// gets --vgap: 0 and no change.
+function _fixStandaloneViewport() {
+  try {
+    const root = document.documentElement;
+    let gap = 0;
+    const standalone = navigator.standalone === true || (window.matchMedia && matchMedia("(display-mode: standalone)").matches);
+    if (standalone && document.body && window.screen) {
+      const probe = document.createElement("div");
+      probe.style.cssText = "position:fixed;top:0;left:0;width:0;height:env(safe-area-inset-top);visibility:hidden;pointer-events:none";
+      document.body.appendChild(probe);
+      const top = probe.getBoundingClientRect().height;
+      probe.remove();
+      const landscape = window.innerWidth > window.innerHeight;
+      const full = landscape ? Math.min(screen.width, screen.height) : Math.max(screen.width, screen.height);
+      const g = full - window.innerHeight;
+      if (top > 0 && g > 0 && Math.abs(g - top) <= 3) gap = g;
+    }
+    root.style.setProperty("--vgap", gap + "px");
+    root.classList.toggle("lx-vgap", gap > 0);
+  } catch (e) {}
+}
+if (typeof window !== "undefined") {
+  const run = () => _fixStandaloneViewport();
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", run); else run();
+  window.addEventListener("resize", run);
+  window.addEventListener("orientationchange", () => setTimeout(run, 300));
+}
 
 // ============================================================
 // THEME / ICONS / EXPORT OPTIONS / MY PRESETS / ROTATE-FLIP
@@ -24901,7 +24950,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.22.1";
+const APP_VERSION = "2.22.2";
 const APP_BUILD = "2026-12-27 13:30";
 
 function App() {
@@ -26076,7 +26125,7 @@ return (React.createElement("div",{role:"main",style:{display:"flex",flexDirecti
                   item("theme",theme==="light"?"moon":"sun",theme==="light"?"Dark mode":"Light mode",toggleTheme),
                   item("close","power","Close LensAI",closeApp,{danger:true}),
                 ].filter(Boolean);
-              })())))),React.createElement("div",{ref:frameRef,style:{flex:1,display:"flex",alignItems:"center",justifyContent:"center",position:"relative",overflow:"hidden",background:"var(--stage)",cursor:!img?"pointer":"default",minHeight:0},onClick:!img?()=>fileRef.current&&fileRef.current.click():undefined},!img&&React.createElement("div",{className:"lx-aurora","aria-hidden":true},React.createElement("i"),React.createElement("i"),React.createElement("i"),React.createElement("b")),React.createElement("div",{ref:compareWrapRef,style:frameFit?{position:"relative",overflow:"hidden",display:img?"inline-block":"none",width:frameFit.w,height:frameFit.h}:{position:"relative",display:img?"inline-block":"none",maxWidth:"100%",maxHeight:"100%"}},React.createElement("canvas",{ref:canvasRef,style:canvasBoxStyle}),img&&splitOn&&renderSplit(),img&&viewMode&&React.createElement("div",{style:{position:"absolute",top:8,left:8,background:"rgba(0,0,0,0.6)",color:"#fff",fontSize:11,fontWeight:800,letterSpacing:"0.1em",padding:"3px 8px",borderRadius:6,pointerEvents:"none"}},viewMode==="original"?"ORIGINAL":viewMode==="analyzed"?"CORRECTION":"HDR"),img&&panel==="crop"&&React.createElement(TransformOverlay,{crop,setCrop,rotation:adj.rotation||0,onRotation:v=>setAdj(p=>({...p,rotation:v})),perspective:adj.perspective||0,onPerspective:v=>setAdj(p=>({...p,perspective:v})),hidden:!!viewMode||splitOn})),img&&analyzed&&!splitOn&&(function(){
+              })())))),React.createElement("div",{ref:frameRef,className:(batchOpen||presetsOpen||exportOpen||shareOpen)?"lx-still":undefined,style:{flex:1,display:"flex",alignItems:"center",justifyContent:"center",position:"relative",overflow:"hidden",background:"var(--stage)",cursor:!img?"pointer":"default",minHeight:0},onClick:!img?()=>fileRef.current&&fileRef.current.click():undefined},!img&&React.createElement("div",{className:"lx-aurora","aria-hidden":true},React.createElement("i"),React.createElement("i"),React.createElement("i"),React.createElement("b")),React.createElement("div",{ref:compareWrapRef,style:frameFit?{position:"relative",overflow:"hidden",display:img?"inline-block":"none",width:frameFit.w,height:frameFit.h}:{position:"relative",display:img?"inline-block":"none",maxWidth:"100%",maxHeight:"100%"}},React.createElement("canvas",{ref:canvasRef,style:canvasBoxStyle}),img&&splitOn&&renderSplit(),img&&viewMode&&React.createElement("div",{style:{position:"absolute",top:8,left:8,background:"rgba(0,0,0,0.6)",color:"#fff",fontSize:11,fontWeight:800,letterSpacing:"0.1em",padding:"3px 8px",borderRadius:6,pointerEvents:"none"}},viewMode==="original"?"ORIGINAL":viewMode==="analyzed"?"CORRECTION":"HDR"),img&&panel==="crop"&&React.createElement(TransformOverlay,{crop,setCrop,rotation:adj.rotation||0,onRotation:v=>setAdj(p=>({...p,rotation:v})),perspective:adj.perspective||0,onPerspective:v=>setAdj(p=>({...p,perspective:v})),hidden:!!viewMode||splitOn})),img&&analyzed&&!splitOn&&(function(){
             // Segmented control: which version of the photo is on screen.
             // With no explicit choice the screen shows the latest edit, so
             // that segment is highlighted.
@@ -26085,7 +26134,7 @@ return (React.createElement("div",{role:"main",style:{display:"flex",flexDirecti
             return React.createElement("div",{role:"group","aria-label":"Photo view",style:{position:"absolute",bottom:12,left:"50%",transform:"translateX(-50%)",display:"flex",gap:2,padding:3,borderRadius:22,background:"rgba(10,12,20,0.72)",backdropFilter:"blur(10px)",WebkitBackdropFilter:"blur(10px)",border:"1px solid rgba(255,255,255,0.12)",zIndex:3,whiteSpace:"nowrap"}},
               seg("original","Original"),seg("analyzed","Correction"),hasEnhanced&&seg("enhanced","HDR"));
           })(),img&&React.createElement(ZoomChip,{zoom:pz.zoom,onReset:pz.reset}),!img&&(
-          React.createElement("div",{className:"lx-home",style:{position:"relative",zIndex:1,display:"flex",flexDirection:"column",alignItems:"center",gap:16,animation:"fadeIn 0.4s"}},React.createElement("div",{className:"lx-ba",role:"img","aria-label":"Example: a dull photo becoming vivid after Enhance",style:{width:"min(320px, calc(100vw - 48px))"}},React.createElement("svg",{className:"lx-dull",viewBox:"0 0 320 180",preserveAspectRatio:"xMidYMid slice",dangerouslySetInnerHTML:{__html:HOME_SCENE_SVG}}),React.createElement("svg",{className:"lx-vivid",viewBox:"0 0 320 180",preserveAspectRatio:"xMidYMid slice",dangerouslySetInnerHTML:{__html:HOME_SCENE_SVG}}),React.createElement("div",{className:"lx-bar"}),React.createElement("span",{className:"lx-tag",style:{left:10}},"BEFORE"),React.createElement("span",{className:"lx-tag",style:{right:10,background:"linear-gradient(135deg,#6366f1,#a855f7)"}},"AFTER")),React.createElement("div",{style:{textAlign:"center"}},React.createElement("p",{style:{fontWeight:800,fontSize:20,letterSpacing:"-0.3px",fontFamily:"'Space Grotesk',system-ui",color:"var(--text)",marginBottom:6}},"Make every photo ",React.createElement("span",{style:{background:"var(--hl)",WebkitBackgroundClip:"text",backgroundClip:"text",color:"transparent"}},"look its best")),React.createElement("p",{style:{fontSize:13,color:"var(--muted2)",lineHeight:1.55,maxWidth:260,margin:"0 auto"}},"AI analysis, automatic correction and one-tap HDR looks -- all on your device.")),React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:10,width:"min(320px, calc(100vw - 48px))",marginTop:4}},
+          React.createElement("div",{className:"lx-home",style:{position:"relative",zIndex:1,display:"flex",flexDirection:"column",alignItems:"center",gap:16,animation:"fadeIn 0.4s"}},React.createElement("div",{className:"lx-ba",role:"img","aria-label":"Example: a dull photo becoming vivid after Enhance",style:{width:"min(320px, calc(100vw - 48px))"}},React.createElement("svg",{className:"lx-dull",viewBox:"0 0 320 180",preserveAspectRatio:"xMidYMid slice",dangerouslySetInnerHTML:{__html:HOME_SCENE_SVG}}),React.createElement("div",{className:"lx-win"},React.createElement("svg",{viewBox:"0 0 320 180",preserveAspectRatio:"xMidYMid slice",dangerouslySetInnerHTML:{__html:HOME_SCENE_SVG}})),React.createElement("div",{className:"lx-barw"},React.createElement("div",{className:"lx-bar"})),React.createElement("span",{className:"lx-tag",style:{left:10}},"BEFORE"),React.createElement("span",{className:"lx-tag",style:{right:10,background:"linear-gradient(135deg,#6366f1,#a855f7)"}},"AFTER")),React.createElement("div",{style:{textAlign:"center"}},React.createElement("p",{style:{fontWeight:800,fontSize:20,letterSpacing:"-0.3px",fontFamily:"'Space Grotesk',system-ui",color:"var(--text)",marginBottom:6}},"Make every photo ",React.createElement("span",{style:{background:"var(--hl)",WebkitBackgroundClip:"text",backgroundClip:"text",color:"transparent"}},"look its best")),React.createElement("p",{style:{fontSize:13,color:"var(--muted2)",lineHeight:1.55,maxWidth:260,margin:"0 auto"}},"AI analysis, automatic correction and one-tap HDR looks -- all on your device.")),React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:10,width:"min(320px, calc(100vw - 48px))",marginTop:4}},
             React.createElement("button",{onClick:e=>{e.stopPropagation();fileRef.current&&fileRef.current.click();},style:{display:"flex",alignItems:"center",justifyContent:"center",gap:10,height:54,borderRadius:16,border:"none",background:"linear-gradient(135deg,#5154e3,#7c3aed)",boxShadow:"0 10px 26px rgba(99,102,241,0.38)",color:"#fff",fontSize:16,fontWeight:800,cursor:"pointer",fontFamily:"inherit"}},React.createElement(Icon,{name:"image",size:20}),"Load Photo"),
             React.createElement("button",{onClick:e=>{e.stopPropagation();setBatchOpen(true);},style:{display:"flex",alignItems:"center",justifyContent:"center",gap:10,height:54,borderRadius:16,border:"1.5px solid var(--bord)",background:"var(--glass)",backdropFilter:"blur(12px)",WebkitBackdropFilter:"blur(12px)",color:"var(--text)",fontSize:16,fontWeight:800,cursor:"pointer",fontFamily:"inherit",boxShadow:"0 2px 8px rgba(0,0,0,0.06)"}},React.createElement(Icon,{name:"layers",size:20}),"Batch Photos",React.createElement("span",{style:{fontSize:11,fontWeight:700,color:"var(--muted2)",marginLeft:2}},"up to "+BATCH_PHOTO_LIMIT)),
             React.createElement("button",{onClick:e=>{e.stopPropagation();setPresetsOpen(true);},style:{alignSelf:"center",display:"flex",alignItems:"center",gap:6,height:36,padding:"0 12px",border:"none",background:"transparent",color:"var(--accent-text)",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},React.createElement(Icon,{name:"bookmark",size:16}),"My presets")),
