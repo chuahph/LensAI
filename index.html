@@ -17647,7 +17647,13 @@ function estimateGeometry(d, W0, H0) {
   }
   // Combine the two tilt estimates (deg of camera tilt, clockwise +).
   // Horizontal lines slope +a for a clockwise tilt; verticals lean -a.
-  const hOk = hConf > 0.35, vOk = vConf > 0.45;
+  // Converging verticals / supporting lines across the frame (see below):
+  // computed first so a busier photo (foliage adds stray edges and pulls the
+  // inlier share down) can still count its verticals when they agree right
+  // across the width -- an upward shot through trees to a gate measured 0.42.
+  let spread0 = 0; for (let k = 0; k < 10; k++) if (vInl > 0 && vBins[k] > 0.04 * vInl) spread0++;
+  const wideV = vInl > 0 && vLeft > 0.15 * vInl && vRight > 0.15 * vInl && spread0 >= 6;
+  const hOk = hConf > 0.35, vOk = vConf > 0.45 || (vConf > 0.38 && wideV);
   let tilt = 0, conf = 0;
   if (hOk && vOk) {
     const wh = hConf * hMass, wv = vConf * vMass;
@@ -17669,10 +17675,14 @@ function estimateGeometry(d, W0, H0) {
   // hold supporting lines (a facade, a street), not just one object's edges.
   let spread = 0; for (let k = 0; k < 10; k++) if (vInl > 0 && vBins[k] > 0.04 * vInl) spread++;
   const bothSides = vInl > 0 && vLeft > 0.15 * vInl && vRight > 0.15 * vInl && spread >= 6;
-  if (vOk && vConf > 0.55 && bothSides) {
+  if (vOk && bothSides) {
     const c = Math.tan(kk / DEG) * H / W;
     const raw = 200 * c;
-    if (Math.abs(raw) >= 5 && Math.abs(raw) <= 60) perspective = Math.round(Math.max(-40, Math.min(40, -raw * 0.8)));
+    if (vConf > 0.55 && Math.abs(raw) >= 5 && Math.abs(raw) <= 60) perspective = Math.round(Math.max(-40, Math.min(40, -raw * 0.8)));
+    // Strong upward shot (a gate or building leaning in hard): only a partial
+    // correction -- enough for the sides to stand more upright without the
+    // stretched look of squaring it up fully.
+    else if (Math.abs(raw) > 60 && Math.abs(raw) <= 300) perspective = -Math.sign(raw) * Math.round(Math.min(35, Math.abs(raw) * 0.3));
   }
   return { rotation, perspective, conf: Math.round(conf * 100) / 100, hAng, hConf, vLean: r, vSlope: kk, vConf, vLeft: vInl ? vLeft / vInl : 0, vRight: vInl ? vRight / vInl : 0, spread: (() => { let n = 0; for (let k = 0; k < 10; k++) if (vInl > 0 && vBins[k] > 0.04 * vInl) n++; return n; })() };
 }
@@ -19108,11 +19118,15 @@ async function processPixels(src, adj, imgStats, opts) {
       // doesn't drag the black point itself up off zero -- a lifted black
       // point reads as a milky/whitish veil. Also reduced from *55 to *40 so
       // the overall shadow lift is gentler.
-      const blackAnchor = Math.min(1, lumN/0.05); // 0 at pure black -> 1 by ~luma 13
+      // Eased in over the deep-shade range (smooth 0 at ~luma 5 -> 1 by
+      // ~luma 41): with the old 0->1 by luma 13 ramp, deep shade (a black
+      // fence, shade under trees, luma 10-30) was lifted by a flat amount
+      // and the whole photo read as milky / whitish.
+      const ba = Math.max(0, Math.min(1, (lumN - 0.02) / 0.14)), blackAnchor = ba * ba * (3 - 2 * ba);
       const tier1 = sv * shadowsTier1PowLut[nearBlack>=1?POW_LUT_N:(nearBlack*POW_LUT_N)|0] * 40 * blackAnchor;
       // Tier 2: mid-dark (20-60%) - moderate lift for shadow detail
       const midDark = Math.max(0, (0.60-lumN)/0.60);
-      const tier2 = sv * shadowsTier2PowLut[midDark>=1?POW_LUT_N:(midDark*POW_LUT_N)|0] * 30;
+      const tier2 = sv * shadowsTier2PowLut[midDark>=1?POW_LUT_N:(midDark*POW_LUT_N)|0] * 30 * (0.35 + 0.65 * blackAnchor);
       const shift = tier1 + tier2;
       if (shift > 0.5) {
         // Luminance gain (capped at 2.5x so near-black noise isn't amplified
@@ -24841,8 +24855,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.20.3";
-const APP_BUILD = "2026-12-27 12:16";
+const APP_VERSION = "2.21.0";
+const APP_BUILD = "2026-12-27 12:45";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -26030,7 +26044,7 @@ return (React.createElement("div",{role:"main",style:{display:"flex",flexDirecti
             React.createElement("button",{onClick:e=>{e.stopPropagation();setBatchOpen(true);},style:{display:"flex",alignItems:"center",justifyContent:"center",gap:10,height:54,borderRadius:16,border:"1.5px solid var(--bord)",background:"var(--surf)",color:"var(--text)",fontSize:16,fontWeight:800,cursor:"pointer",fontFamily:"inherit",boxShadow:"0 2px 8px rgba(0,0,0,0.06)"}},React.createElement(Icon,{name:"layers",size:20}),"Batch Photos",React.createElement("span",{style:{fontSize:11,fontWeight:700,color:"var(--muted2)",marginLeft:2}},"up to "+BATCH_PHOTO_LIMIT)),
             React.createElement("button",{onClick:e=>{e.stopPropagation();setPresetsOpen(true);},style:{alignSelf:"center",display:"flex",alignItems:"center",gap:6,height:36,padding:"0 12px",border:"none",background:"transparent",color:"var(--accent-text)",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},React.createElement(Icon,{name:"bookmark",size:16}),"My presets")),
           React.createElement("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,width:"min(320px, calc(100vw - 48px))"}},[["sparkle","Smart HDR"],["sun","Auto correction"],["image","Skin-safe colour"],["moon","Night & indoor"]].map(([ic,t])=>React.createElement("div",{key:t,style:{display:"flex",alignItems:"center",gap:8,padding:"10px 10px",borderRadius:12,border:"1px solid var(--bord)",background:"var(--tint)",fontSize:12,fontWeight:700,color:"var(--text2)"}},React.createElement("span",{style:{display:"flex",color:"var(--accent-text)"}},React.createElement(Icon,{name:ic,size:16})),t))))
-        ),img&&(
+        ),img&&panel!=="crop"&&(
           React.createElement("div",{style:{position:"absolute",top:10,left:"50%",transform:"translateX(-50%)",display:"flex",flexDirection:"column",alignItems:"center",gap:5,zIndex:3}},autoHDR&&autoPre&&(
               React.createElement("div",{style:{background:"rgba(6,8,15,0.88)",backdropFilter:"blur(10px)",WebkitBackdropFilter:"blur(10px)",border:"1px solid "+autoPre.color+"55",borderRadius:18,padding:"5px 6px 5px 11px",display:"flex",alignItems:"center",gap:6,whiteSpace:"nowrap",boxShadow:"0 4px 14px rgba(0,0,0,0.35)"}},React.createElement("div",{style:{width:6,height:6,borderRadius:"50%",background:autoPre.color}}),React.createElement("span",{style:{fontSize:12,fontWeight:700,color:autoPre.color}},"Auto HDR: ",autoPre.label),analyzed&&analysis&&React.createElement("button",{onClick:()=>{clearTimeout(modalAutoCloseRef.current);setModal(true);},title:"Open photo analysis","aria-label":"Score "+analysis.overallScore+" out of 100, open photo analysis",style:{background:"rgba(99,102,241,0.28)",color:"#c7d2fe",border:"none",fontSize:12,fontWeight:800,padding:"3px 8px",borderRadius:9,cursor:"pointer",fontFamily:"inherit"}},analysis.overallScore,"/100"))
             ),React.createElement("div",{style:{display:"flex",gap:4,flexWrap:"wrap",justifyContent:"center"}},imgStats&&imgStats.isHazy&&React.createElement(Flag,{color:"#fbbf24"},"Haze"),imgStats&&imgStats.hasSky&&React.createElement(Flag,{color:"#60a5fa"},"Sky"),imgStats&&imgStats.isWarm&&React.createElement(Flag,{color:"#fb923c"},"Warm cast"),imgStats&&imgStats.isCool&&React.createElement(Flag,{color:"#818cf8"},"Cool cast")))
@@ -28567,6 +28581,25 @@ function CollageAgent({ initialOrder, files, onClose, onShareCollage }) {
 function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspective,hidden}){
   const wrapRef = useRef(null);
   const dragRef = useRef(null);
+  // Which guide set to draw: null (idle: faint rule-of-thirds in the crop
+  // box), "crop" (resizing/moving: bright thirds), "level" (rotate or
+  // perspective: a fine alignment grid over the whole photo + a centre
+  // cross, so horizons and verticals can be lined up against it).
+  const [guide, setGuide] = useState(null);
+  // Rotation/perspective can also change from the Crop panel's sliders; show
+  // the alignment grid while they move and fade it ~0.9s after they stop.
+  const lastGeoRef = useRef([rotation, perspective]);
+  const fadeRef = useRef(0);
+  useEffect(()=>{
+    const [r0,p0] = lastGeoRef.current;
+    lastGeoRef.current = [rotation, perspective];
+    if (r0 === rotation && p0 === perspective) return;
+    if (dragRef.current) return;
+    setGuide("level");
+    clearTimeout(fadeRef.current);
+    fadeRef.current = setTimeout(()=>setGuide(g=>g==="level"&&!dragRef.current?null:g), 900);
+  },[rotation, perspective]);
+  useEffect(()=>()=>clearTimeout(fadeRef.current),[]);
 
   const onMove = useCallback((e)=>{
     const d = dragRef.current;
@@ -28600,7 +28633,7 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
     setCrop({x,y,w,h});
   },[onRotation,onPerspective,setCrop]);
 
-  const onUp = useCallback(()=>{ dragRef.current = null; },[]);
+  const onUp = useCallback(()=>{ if (dragRef.current) { dragRef.current = null; setGuide(null); } },[]);
 
   useEffect(()=>{
     window.addEventListener("pointermove", onMove);
@@ -28617,6 +28650,8 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
       startNX: (e.clientX-rect.left)/rect.width, startNY: (e.clientY-rect.top)/rect.height,
       startCrop: crop, startVal: type==="rotate" ? rotation : perspective,
     };
+    clearTimeout(fadeRef.current);
+    setGuide(type==="rotate"||type==="perspective" ? "level" : "crop");
   };
 
   const handle = (leftPct,topPct,cursor,type) => React.createElement("div",{
@@ -28633,7 +28668,29 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
   // Enhanced snapshot -- they edit the live adj state, which isn't what's
   // currently on screen in that mode.
   if (hidden) return null;
-  return React.createElement("div",{ref:wrapRef,style:{position:"absolute",inset:0,pointerEvents:"none"}},
+  // Guide lines. Each is a 1px white line with a dark hairline shadow so it
+  // stays visible on both bright skies and dark shadows.
+  const line = (key, vertical, pos, from, len, alpha, dash) => React.createElement("div",{key,"aria-hidden":true,style: vertical
+    ? {position:"absolute",left:pos+"%",top:from+"%",height:len+"%",width:0,borderLeft:(dash?"1px dashed ":"1px solid ")+"rgba(255,255,255,"+alpha+")",boxShadow:"0 0 0 0.5px rgba(0,0,0,"+(alpha*0.45)+")",pointerEvents:"none"}
+    : {position:"absolute",top:pos+"%",left:from+"%",width:len+"%",height:0,borderTop:(dash?"1px dashed ":"1px solid ")+"rgba(255,255,255,"+alpha+")",boxShadow:"0 0 0 0.5px rgba(0,0,0,"+(alpha*0.45)+")",pointerEvents:"none"}});
+  const guides = [];
+  const tA = guide==="crop" ? 0.85 : guide==="level" ? 0.55 : 0.32;
+  for (let k=1;k<3;k++) {
+    guides.push(line("tv"+k, true, left + crop.w*100*k/3, top, crop.h*100, tA));
+    guides.push(line("th"+k, false, top + crop.h*100*k/3, left, crop.w*100, tA));
+  }
+  if (guide==="level") {
+    // Fine 8x8 grid over the whole photo for lining up edges anywhere.
+    for (let k=1;k<8;k++) {
+      if (k===4) continue;
+      guides.push(line("gv"+k, true, k*12.5, 0, 100, 0.28));
+      guides.push(line("gh"+k, false, k*12.5, 0, 100, 0.28));
+    }
+    // Centre cross through the whole photo (true vertical + horizon).
+    guides.push(line("cv", true, 50, 0, 100, 0.9, true));
+    guides.push(line("ch", false, 50, 0, 100, 0.9, true));
+  }
+  return React.createElement("div",{ref:wrapRef,"data-guide":guide||"idle",style:{position:"absolute",inset:0,pointerEvents:"none"}},
     React.createElement("div",{style:{position:"absolute",left:0,top:0,right:0,height:top+"%",background:mask}}),
     React.createElement("div",{style:{position:"absolute",left:0,top:bottom+"%",right:0,bottom:0,background:mask}}),
     React.createElement("div",{style:{position:"absolute",left:0,top:top+"%",width:left+"%",height:crop.h*100+"%",background:mask}}),
@@ -28643,6 +28700,7 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
       style:{position:"absolute",left:left+"%",top:top+"%",width:crop.w*100+"%",height:crop.h*100+"%",
         border:"1.5px solid rgba(255,255,255,0.9)",cursor:"move",pointerEvents:"auto",touchAction:"none"}
     }),
+    ...guides,
     handle(left,top,"nwse-resize","tl"), handle(right,top,"nesw-resize","tr"),
     handle(left,bottom,"nesw-resize","bl"), handle(right,bottom,"nwse-resize","br"),
     handle(cx,top,"ns-resize","t"), handle(cx,bottom,"ns-resize","b"),
