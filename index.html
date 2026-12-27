@@ -24901,7 +24901,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.22.0";
+const APP_VERSION = "2.22.1";
 const APP_BUILD = "2026-12-27 12:52";
 
 function App() {
@@ -28825,13 +28825,22 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
     padding-right: env(safe-area-inset-right);
     box-sizing: border-box;
   }
+  /* #root fills the body's content box (the screen minus the top inset
+     that body padding already reserves) and keeps the bottom inset as its
+     own padding, so controls stay clear of the home indicator. An earlier
+     calc(100dvh - top - bottom) subtracted the bottom inset AND padded it,
+     leaving an empty strip twice the home-indicator height at the bottom
+     of tall iPhones. */
   #root {
-    height: calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    height: 100%;
     width: 100%;
     overflow: hidden;
     padding-bottom: env(safe-area-inset-bottom);
     box-sizing: border-box;
   }
+  /* Start screen: let its background run under the home indicator too
+     (its content is centred, so nothing sits in that strip). */
+  #root:has(.lx-aurora) { padding-bottom: 0; }
   /* Simple loading splash, shown only very briefly now -- both bundled
      scripts above are local files (no network round-trip), so React
      mounts essentially immediately rather than waiting on CDN fetches
