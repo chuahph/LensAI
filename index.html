@@ -23634,7 +23634,12 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim, opts)
   // killed on an iPhone -- it keeps the proven single-core path.
   const hybrid = !(opts && opts.noHelper) && (big || (typeof window !== "undefined" && window.__lxForceHybrid)) && !!_getPreviewPool();
   const pool = hybrid ? _getPreviewPool() : big ? null : _getPreviewPool();
-  const lanes = pool ? 2 : 1;
+  // Batch save queue (opts.keepPool): main + 2 helpers. Measured on an
+  // iPhone with 1 helper the strips split evenly (helper as fast as main),
+  // so a second helper is worth its extra worker memory there; the editor
+  // never uses helpers (opts.noHelper).
+  const helpers = hybrid ? Math.max(1, Math.min((opts && opts.keepPool) ? 2 : 1, (pool && pool.size) || 1)) : 0;
+  const lanes = hybrid ? 1 + helpers : pool ? 2 : 1;
   _lastSaveTiming.cores = lanes; _lastSaveTiming.split = null;
   const slices = new Array(jobs.length), runs = new Array(jobs.length);
   let nextRead = 0;
@@ -23665,7 +23670,7 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim, opts)
       // is written (its halo overlaps k's rows), and finished strips are
       // written back strictly in order. At most WINDOW strips are taken
       // ahead of the oldest unwritten one, bounding the buffered results.
-      const WINDOW = 4, results = new Array(jobs.length);
+      const WINDOW = 2 * lanes, results = new Array(jobs.length);
       let nextTake = 0, nextWrite = 0, nMain = 0, nHelper = 0, waiters = [];
       const flush = () => {
         while (nextWrite < jobs.length && results[nextWrite] && (nextWrite + 1 >= jobs.length || nextRead > nextWrite + 1)) {
@@ -23689,7 +23694,7 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim, opts)
           flush();
         }
       };
-      await Promise.all([lane(true), lane(false)]);
+      await Promise.all([lane(true), ...Array.from({ length: helpers }, () => lane(false))]);
       flush();
       _lastSaveTiming.split = [nMain, nHelper];
     } else {
@@ -24694,7 +24699,10 @@ if (!document.getElementById("lensai-css")) {
     // ---- Home screen (no photo loaded) ----
     // Aurora: three soft colour glows drifting slowly behind the content,
     // plus a faint dot grid that fades out toward the edges.
-    ".lx-aurora{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:0}",
+    // Fades out over the bottom so the start screen ends in plain --bg -- the
+    // same colour iOS paints in the strip some Home Screen apps leave below
+    // the viewport, so no edge shows there.
+    ".lx-aurora{position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:0;-webkit-mask-image:linear-gradient(to bottom,#000 70%,transparent 100%);mask-image:linear-gradient(to bottom,#000 70%,transparent 100%)}",
     // Soft glows are radial gradients (no CSS blur filter) and only their
     // transform animates, so the phone's compositor moves them without any
     // repainting -- a live blur here measurably slowed photo processing.
@@ -25051,7 +25059,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.24.1";
+const APP_VERSION = "2.25.0";
 const APP_BUILD = "2026-12-28 08:30";
 
 function App() {
@@ -26226,7 +26234,7 @@ return (React.createElement("div",{role:"main",style:{display:"flex",flexDirecti
                   item("theme",theme==="light"?"moon":"sun",theme==="light"?"Dark mode":"Light mode",toggleTheme),
                   item("close","power","Close LensAI",closeApp,{danger:true}),
                 ].filter(Boolean);
-              })())))),React.createElement("div",{ref:frameRef,className:(batchOpen||presetsOpen||exportOpen||shareOpen)?"lx-still":undefined,style:{flex:1,display:"flex",alignItems:"center",justifyContent:"center",position:"relative",overflow:"hidden",background:"var(--stage)",cursor:!img?"pointer":"default",minHeight:0},onClick:!img?()=>fileRef.current&&fileRef.current.click():undefined},!img&&React.createElement("div",{className:"lx-aurora","aria-hidden":true},React.createElement("i"),React.createElement("i"),React.createElement("i"),React.createElement("b")),React.createElement("div",{ref:compareWrapRef,style:frameFit?{position:"relative",overflow:"hidden",display:img?"inline-block":"none",width:frameFit.w,height:frameFit.h}:{position:"relative",display:img?"inline-block":"none",maxWidth:"100%",maxHeight:"100%"}},React.createElement("canvas",{ref:canvasRef,style:canvasBoxStyle}),img&&splitOn&&renderSplit(),img&&viewMode&&React.createElement("div",{style:{position:"absolute",top:8,left:8,background:"rgba(0,0,0,0.6)",color:"#fff",fontSize:11,fontWeight:800,letterSpacing:"0.1em",padding:"3px 8px",borderRadius:6,pointerEvents:"none"}},viewMode==="original"?"ORIGINAL":viewMode==="analyzed"?"CORRECTION":"HDR"),img&&panel==="crop"&&React.createElement(TransformOverlay,{crop,setCrop,rotation:adj.rotation||0,onRotation:v=>setAdj(p=>({...p,rotation:v})),perspective:adj.perspective||0,onPerspective:v=>setAdj(p=>({...p,perspective:v})),hidden:!!viewMode||splitOn})),img&&analyzed&&!splitOn&&(function(){
+              })())))),React.createElement("div",{ref:frameRef,className:(batchOpen||presetsOpen||exportOpen||shareOpen)?"lx-still":undefined,style:{flex:1,display:"flex",alignItems:"center",justifyContent:"center",position:"relative",overflow:"hidden",background:!img?"var(--bg)":"var(--stage)",cursor:!img?"pointer":"default",minHeight:0},onClick:!img?()=>fileRef.current&&fileRef.current.click():undefined},!img&&React.createElement("div",{className:"lx-aurora","aria-hidden":true},React.createElement("i"),React.createElement("i"),React.createElement("i"),React.createElement("b")),React.createElement("div",{ref:compareWrapRef,style:frameFit?{position:"relative",overflow:"hidden",display:img?"inline-block":"none",width:frameFit.w,height:frameFit.h}:{position:"relative",display:img?"inline-block":"none",maxWidth:"100%",maxHeight:"100%"}},React.createElement("canvas",{ref:canvasRef,style:canvasBoxStyle}),img&&splitOn&&renderSplit(),img&&viewMode&&React.createElement("div",{style:{position:"absolute",top:8,left:8,background:"rgba(0,0,0,0.6)",color:"#fff",fontSize:11,fontWeight:800,letterSpacing:"0.1em",padding:"3px 8px",borderRadius:6,pointerEvents:"none"}},viewMode==="original"?"ORIGINAL":viewMode==="analyzed"?"CORRECTION":"HDR"),img&&panel==="crop"&&React.createElement(TransformOverlay,{crop,setCrop,rotation:adj.rotation||0,onRotation:v=>setAdj(p=>({...p,rotation:v})),perspective:adj.perspective||0,onPerspective:v=>setAdj(p=>({...p,perspective:v})),hidden:!!viewMode||splitOn})),img&&analyzed&&!splitOn&&(function(){
             // Segmented control: which version of the photo is on screen.
             // With no explicit choice the screen shows the latest edit, so
             // that segment is highlighted.
@@ -27719,9 +27727,14 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   };
   const BORD="var(--bord)";
 
-  return React.createElement("div",{style:{position:"fixed",inset:0,background:"rgba(0,0,0,0.82)",backdropFilter:"blur(12px)",display:"flex",alignItems:"flex-end",zIndex:60,animation:"fadeIn 0.2s",paddingTop:"env(safe-area-inset-top)",paddingBottom:"env(safe-area-inset-bottom)"},onClick:e=>{if(e.target===e.currentTarget&&!busy) onClose();}},
-    React.createElement("div",{style:{background:"var(--sheet)",borderRadius:"22px 22px 0 0",borderTop:"1px solid "+BORD,boxShadow:"0 -16px 48px rgba(0,0,0,0.55)",width:"100%",maxHeight:"calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 28px)",overflowY:"auto",animation:"slideUp 0.3s ease-out"}},
-      React.createElement("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"16px 16px 12px",borderBottom:"1px solid "+BORD,position:"sticky",top:0,background:"var(--sheet)",borderRadius:"22px 22px 0 0",zIndex:5}},
+  // Full-screen page (no dark backdrop above or below). The sheet runs
+  // BATCH_TAIL px past the bottom of the viewport and pads that back inside:
+  // invisible on normal phones, but on iPhone Home Screen apps whose viewport
+  // stops short of the real screen edge it fills the strip that used to show
+  // as a dark band + light bar under Batch.
+  return React.createElement("div",{style:{position:"fixed",inset:0,background:"var(--sheet)",zIndex:60,animation:"fadeIn 0.2s",paddingTop:"env(safe-area-inset-top)",overflow:"visible"}},
+    React.createElement("div",{style:{background:"var(--sheet)",width:"100%",height:"calc(100% + 72px)",paddingBottom:"calc(env(safe-area-inset-bottom) + 72px)",overflowY:"auto",WebkitOverflowScrolling:"touch",animation:"slideUp 0.3s ease-out"}},
+      React.createElement("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"16px 16px 12px",borderBottom:"1px solid "+BORD,position:"sticky",top:0,background:"var(--sheet)",zIndex:5}},
         React.createElement("div",{style:{display:"flex",flexDirection:"column",gap:2,minWidth:0}},
           React.createElement("div",{style:{fontFamily:"'Space Grotesk',system-ui",fontWeight:800,fontSize:20,letterSpacing:"-0.3px"}},"Batch Photos"),
           React.createElement("div",{style:{fontSize:12,color:"var(--muted2)"}},files.length?files.length+" of "+BATCH_PHOTO_LIMIT+" photos":"Up to "+BATCH_PHOTO_LIMIT+" photos at once")),
