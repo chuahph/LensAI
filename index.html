@@ -25092,7 +25092,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.26.0";
+const APP_VERSION = "2.26.1";
 const APP_BUILD = "2026-12-28 14:12";
 
 function App() {
@@ -27641,7 +27641,13 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
         // is open (so saving and rendering don't compete for memory) or when
         // the unsaved photos pass PENDING_CAP -- they sit in memory until
         // saved, and the iPhone kills the app at ~1.5GB.
-        const PENDING_CAP=250*1024*1024;
+        // 250MB was fine for 12-24MP photos, but with 49MP photos an iPhone
+        // was killed mid-queue while encoding (v2.26.0 crash report: step
+        // "encode", 6048x8064, ~15 unsaved): the unsaved pile, the 200MB
+        // canvas being encoded and the encoder's own buffers all peak
+        // together. Big photos pause earlier.
+        const PENDING_CAP_NORMAL=250*1024*1024, PENDING_CAP_BIG=160*1024*1024;
+        let PENDING_CAP=PENDING_CAP_NORMAL;
         // Warm the helper workers first: a fresh worker runs the pixel code
         // un-optimised until its JIT kicks in, which made the first one or
         // two 48MP photos of a queue ~2x slower than the rest on an iPhone.
@@ -27662,10 +27668,16 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
           q.paused=false;
           if(q.stop) break;
           const base=q.prepared;
-          _batchHelperCap = q.bytes > 120*1024*1024 ? 2 : 3;
+          // Fewer helpers once unsaved photos pile up -- and when dropping
+          // the 3rd helper, restart the pool so the memory its heap grew to
+          // (full-width 49MP strips) is actually returned, not just idle.
+          const wantCap = q.bytes > 80*1024*1024 ? 2 : 3;
+          if (wantCap < _batchHelperCap && _poolNeedsRetire) { _retirePreviewPool(); try { await warmPreviewPool(); } catch (e) {} }
+          _batchHelperCap = wantCap;
           const out=await withScratchLock(()=>exportOrganizeAgent(group, files, (d)=>setZipProgress({done:base+d,total:q.total,part:1,parts:1}), true));
           if(q.stop) break;
           q.pending.push(...out); out.forEach(f=>{ q.bytes+=f.size; });
+          if(_lastSaveTiming.mp>30) PENDING_CAP=PENDING_CAP_BIG;
           q.prepared+=group.length; show();
         }
         q.doneAll=true; show();
