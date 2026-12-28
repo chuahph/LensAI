@@ -25063,7 +25063,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.25.1";
+const APP_VERSION = "2.25.2";
 const APP_BUILD = "2026-12-28 11:54";
 
 function App() {
@@ -26768,7 +26768,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   // output depends on which preset/corrections are picked). Cache the
   // decoded preview+full-res pixel data here, once per opened photo, and
   // reuse it for every later click until a different photo is opened.
-  const editDecodeRef = useRef({ fileIndex: null, previewData: null, stats: null, fullData: null });
+  const editDecodeRef = useRef({ fileIndex: null, previewData: null, stats: null });
   // Bumped on every preset/correction pick so a superseded preview-res
   // reanalyze (see the effect below) can bail out instead of overwriting
   // a newer click's result -- the single-photo editor's slider drag never
@@ -27355,7 +27355,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   // canvas like the rest of the pipeline.
   const ensureEditDecode = async (fileIndex, file) => {
     const cache = editDecodeRef.current;
-    if (cache.fileIndex === fileIndex && cache.previewData && cache.fullData) return cache;
+    if (cache.fileIndex === fileIndex && cache.previewData && cache.viewData) return cache;
     const image = await decodeAgent(file);
     const { previewData, stats: stats0 } = analysisAgent(image);
     const stats = await visionRefineStats(stats0, previewData);
@@ -27369,20 +27369,14 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
     const vcv = _getScratch("A", vw, vh);
     vcv.getContext("2d").drawImage(image, 0, 0, vw, vh);
     const viewData = vcv.getContext("2d").getImageData(0, 0, vw, vh);
-    // Mirrors drawFullResFromBitmap's sizing, but doesn't close `image`
-    // until after this draw -- drawFullResFromBitmap closes it
-    // immediately, which would leave nothing for analysisAgent above to
-    // have drawn from if the order were reversed.
-    const FULL_MAX = 12000;
-    let w = image.width, h = image.height;
-    if (w > FULL_MAX) { h = Math.round(h * FULL_MAX / w); w = FULL_MAX; }
-    if (h > FULL_MAX) { w = Math.round(w * FULL_MAX / h); h = FULL_MAX; }
-    ({ w, h } = _fitCanvasArea(w, h));
-    const cv = _getScratch("A", w, h);
-    cv.getContext("2d").drawImage(image, 0, 0, w, h);
-    const fullData = cv.getContext("2d").getImageData(0, 0, w, h);
+    // No full-resolution copy: this used to also draw the whole photo into
+    // a full-size canvas and keep its ImageData (~200MB each for a 49MP
+    // photo, ~400MB together) for as long as the edit view was open -- but
+    // nothing ever read it (saving decodes the file again). On an iPhone
+    // that dead weight got the app killed while changing looks here.
     if (typeof image.close === "function") image.close();
-    const next = { fileIndex, previewData, viewData, stats, fullData };
+    _releaseScratch();
+    const next = { fileIndex, previewData, viewData, stats };
     editDecodeRef.current = next;
     return next;
   };
@@ -27408,7 +27402,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
     // Releases the cached full-res buffer (up to ~192MB) the moment the
     // modal closes instead of leaving it pinned until the next photo is
     // opened overwrites it.
-    editDecodeRef.current = { fileIndex: null, previewData: null, stats: null, fullData: null };
+    editDecodeRef.current = { fileIndex: null, previewData: null, stats: null };
   };
   // Escape closes the top overlay on the batch screen (share, collage, HDR
   // picker, the Reanalyze viewer).
