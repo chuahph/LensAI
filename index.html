@@ -23382,6 +23382,30 @@ function _getPreviewPool() {
   return _previewPool;
 }
 let _poolNeedsRetire = false;
+// Batch save queue, big photos: how many helper workers to run beside the
+// main thread. Self-tuning per queue, because the best count depends on the
+// phone (performance vs efficiency cores, memory): the first big photo uses
+// 2 helpers, the next one 3, then whichever measured faster per megapixel;
+// the choice keeps being checked against fresh timings, so if 3 helpers
+// start losing (thermal throttling, memory pressure) it drops back to 2.
+let _helperTune = { 2: null, 3: null };
+function _resetBatchHelpers() { _helperTune = { 2: null, 3: null }; }
+// The save queue lowers this to 2 while many finished-but-unsaved photos
+// are held in memory, so the 3rd helper's extra memory only comes on top
+// of a small pile.
+let _batchHelperCap = 3;
+function _pickBatchHelpers() {
+  if (_batchHelperCap < 3) return 2;
+  const t = _helperTune;
+  if (t[2] == null) return 2;
+  if (t[3] == null) return 3;
+  return t[3] < t[2] * 0.97 ? 3 : 2;
+}
+function _recordBatchHelpers(n, msPerMP) {
+  if (n !== 2 && n !== 3) return;
+  const old = _helperTune[n];
+  _helperTune[n] = old == null ? msPerMP : old * 0.5 + msPerMP * 0.5;
+}
 function _retirePreviewPool() {
   _poolNeedsRetire = false;
   try { _previewPool && _previewPool.close(); } catch (e) {}
@@ -23638,7 +23662,8 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim, opts)
   // iPhone with 1 helper the strips split evenly (helper as fast as main),
   // so a second helper is worth its extra worker memory there; the editor
   // never uses helpers (opts.noHelper).
-  const helpers = hybrid ? Math.max(1, Math.min((opts && opts.keepPool) ? 2 : 1, (pool && pool.size) || 1)) : 0;
+  const helpers = hybrid ? Math.max(1, Math.min((opts && opts.keepPool) ? _pickBatchHelpers() : 1, (pool && pool.size) || 1)) : 0;
+  const tHyb = performance.now();
   const lanes = hybrid ? 1 + helpers : pool ? 2 : 1;
   _lastSaveTiming.cores = lanes; _lastSaveTiming.split = null;
   const slices = new Array(jobs.length), runs = new Array(jobs.length);
@@ -23670,7 +23695,10 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim, opts)
       // is written (its halo overlaps k's rows), and finished strips are
       // written back strictly in order. At most WINDOW strips are taken
       // ahead of the oldest unwritten one, bounding the buffered results.
-      const WINDOW = 2 * lanes, results = new Array(jobs.length);
+      // Strips taken ahead of the oldest unwritten one: enough to keep every
+      // lane busy, few enough that finished strips (~8MB each on a 48MP
+      // photo) don't pile up waiting for a slow one.
+      const WINDOW = lanes + 1, results = new Array(jobs.length);
       let nextTake = 0, nextWrite = 0, nMain = 0, nHelper = 0, waiters = [];
       const flush = () => {
         while (nextWrite < jobs.length && results[nextWrite] && (nextWrite + 1 >= jobs.length || nextRead > nextWrite + 1)) {
@@ -23697,6 +23725,7 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim, opts)
       await Promise.all([lane(true), ...Array.from({ length: helpers }, () => lane(false))]);
       flush();
       _lastSaveTiming.split = [nMain, nHelper];
+      if (opts && opts.keepPool) _recordBatchHelpers(helpers, (performance.now() - tHyb) / Math.max(1, w * h / 1e6));
     } else {
       for (let j = 0; j < jobs.length; j++) {
         readUpTo(j + lanes, true);     // keep `lanes` strips running ahead
@@ -25063,8 +25092,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.25.2";
-const APP_BUILD = "2026-12-28 12:31";
+const APP_VERSION = "2.26.0";
+const APP_BUILD = "2026-12-28 14:12";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -27618,6 +27647,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
         // two 48MP photos of a queue ~2x slower than the rest on an iPhone.
         // The warm-up is a few small throwaway renders (~1s).
         try { await warmPreviewPool(); } catch (e) {}
+        _resetBatchHelpers();
         const q={pending:[],bytes:0,saved:0,prepared:0,total:usable.length,doneAll:false,stop:false,sharing:false,paused:false,wake:null};
         saveQueueRef.current=q;
         const show=()=>setSaveReady({ready:q.pending.length,saved:q.saved,prepared:q.prepared,total:q.total,doneAll:q.doneAll,sharing:q.sharing,paused:q.paused});
@@ -27632,6 +27662,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
           q.paused=false;
           if(q.stop) break;
           const base=q.prepared;
+          _batchHelperCap = q.bytes > 120*1024*1024 ? 2 : 3;
           const out=await withScratchLock(()=>exportOrganizeAgent(group, files, (d)=>setZipProgress({done:base+d,total:q.total,part:1,parts:1}), true));
           if(q.stop) break;
           q.pending.push(...out); out.forEach(f=>{ q.bytes+=f.size; });
