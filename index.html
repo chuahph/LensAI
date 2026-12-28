@@ -17354,7 +17354,7 @@ const SEV = {
   low:  { bg:"rgba(34,197,94,0.15)",  color:"#22c55e", label:"LOW"  },
 };
 
-const blankAdj = () => ({ ...Object.fromEntries(ADJUSTMENTS.map(a => [a.id, 0])), rotation: 0, perspective: 0 });
+const blankAdj = () => ({ ...Object.fromEntries(ADJUSTMENTS.map(a => [a.id, 0])), rotation: 0, perspective: 0, perspectiveH: 0 });
 const clamp    = v => v < 0 ? 0 : v > 255 ? 255 : v;
 const lerp     = (a, b, t) => a + (b - a) * t;
 // Auto-levels tone map (0..255 -> 0..255) for a washed-out photo, strength
@@ -21837,7 +21837,7 @@ async function renderAgent(data, adj, stats, crop, opts) {
   let outCv = document.createElement("canvas");
   outCv.width = processed.width; outCv.height = processed.height;
   outCv.getContext("2d").putImageData(processed, 0, 0);
-  outCv = applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, crop });
+  outCv = applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, crop });
   // Thumbnail drawn before this function returns -- imageDataToCanvas
   // hands back a shared scratch canvas that the next sequential batch
   // item will redraw into, so nothing from outCv can be read lazily
@@ -21923,7 +21923,7 @@ async function renderFullCanvas(data, adj, stats, crop) {
   let outCv = imageDataToCanvas(processed);
   // Apply the same crop/straighten/perspective geometry the batch-edit
   // modal set on this result (no-op for results never opened for framing).
-  return applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, crop });
+  return applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, crop });
 }
 async function renderFullFromData(data, adj, stats, crop) {
   const outCv = await renderFullCanvas(data, adj, stats, crop);
@@ -22027,7 +22027,7 @@ async function collageSourceCanvas(file, adj, stats, crop, maxDim) {
   if (typeof image.close === "function") image.close();
   const processed = await processPixels(data, adj, stats, { inPlace: true });
   let outCv = imageDataToCanvas(processed);
-  outCv = applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, crop });
+  outCv = applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, crop });
   return outCv;
 }
 // Draws `src` into the cell (x,y,w,h) starting from a "contain" base fit --
@@ -23001,7 +23001,7 @@ async function batchProcessFile(file, goalId, onStage, opts, analyzed) {
   // perspective set in the viewer) keeps that framing instead of resetting it.
   let crop = null;
   if (framing) {
-    finalAdj.rotation = framing.rotation || 0; finalAdj.perspective = framing.perspective || 0;
+    finalAdj.rotation = framing.rotation || 0; finalAdj.perspective = framing.perspective || 0; finalAdj.perspectiveH = framing.perspectiveH || 0;
     if (framing.crop && (framing.crop.x > 0 || framing.crop.y > 0 || framing.crop.w < 1 || framing.crop.h < 1)) crop = framing.crop;
   }
   note("render");
@@ -23469,7 +23469,7 @@ let _statsIds = new WeakMap(), _statsNext = 1;
 function _specKey(adj, stats) {
   let sid = stats ? _statsIds.get(stats) : 0;
   if (stats && !sid) { sid = _statsNext++; _statsIds.set(stats, sid); }
-  return sid + "|" + Object.keys(adj).filter(k => adj[k] && k !== "rotation" && k !== "perspective").sort().map(k => k + ":" + adj[k]).join(",");
+  return sid + "|" + Object.keys(adj).filter(k => adj[k] && k !== "rotation" && k !== "perspective" && k !== "perspectiveH").sort().map(k => k + ":" + adj[k]).join(",");
 }
 function speculatePreview(src, adj, imgStats) {
   if (!src || !adj) return null;
@@ -23763,7 +23763,7 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim, opts)
     } else if (pool) _parkPreviewPool();
   }
   _releasePixelScratch();
-  return applyGeometryToCanvas(cv, { rotation: adj.rotation, perspective: adj.perspective, crop });
+  return applyGeometryToCanvas(cv, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, crop });
 }
 
 // Low-memory AND multi-core full-res render for phones (single-photo Save):
@@ -23829,7 +23829,7 @@ async function renderCanvasBandsParallel(image, adj, stats) {
   // Canvas A (the original) is no longer needed; free its backing store
   // before the geometry canvases are made.
   src.width = src.height = 1; _scratchA = null;
-  return applyGeometryToCanvas(dst, { rotation: adj.rotation, perspective: adj.perspective });
+  return applyGeometryToCanvas(dst, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH });
 }
 
 // Where the last phone save spent its time, shown on the batch Save card so
@@ -23910,7 +23910,7 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
           enc = await canvasLock(async () => {
             const id = new ImageData(new Uint8ClampedArray(processedBuf), w, h);
             let cv = imageDataToCanvas(id);
-            cv = applyGeometryToCanvas(cv, { rotation: r.adj.rotation, perspective: r.adj.perspective, crop: r.crop });
+            cv = applyGeometryToCanvas(cv, { rotation: r.adj.rotation, perspective: r.adj.perspective, perspectiveH: r.adj.perspectiveH, crop: r.crop });
             return await encodeCanvas(cv, zipPrefs);
           });
         } catch (err) {
@@ -24049,7 +24049,19 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
 // that even the narrowest strip still spans the full canvas width (so the
 // sides never show empty space -- excess on wider strips is simply clipped
 // by the canvas bounds).
-function applyPerspective(src, w, h, perspectiveValue, dstCanvas) {
+function applyPerspective(src, w, h, perspectiveValue, dstCanvas, perspectiveH) {
+  if (perspectiveH) {
+    // Horizontal keystone first (into its own canvas), then the vertical one.
+    const tmp = document.createElement("canvas"); tmp.width = w; tmp.height = h;
+    const hv = applyPerspectiveH(src, w, h, perspectiveH, tmp);
+    if (!perspectiveValue) {
+      if (!dstCanvas) return hv;
+      const dc = dstCanvas.getContext("2d"); dc.clearRect(0, 0, w, h); dc.drawImage(hv, 0, 0); _freeCanvas(hv); return dstCanvas;
+    }
+    const out = applyPerspective(hv, w, h, perspectiveValue, dstCanvas);
+    _freeCanvas(hv);
+    return out;
+  }
   if (!perspectiveValue) return src;
   // Callers in the heavy render pipeline let this default to the shared
   // scratch canvas; the live batch-edit preview passes its own throwaway
@@ -24070,6 +24082,30 @@ function applyPerspective(src, w, h, perspectiveValue, dstCanvas) {
     const drawW = w * rowScale;
     const drawX = (w - drawW) / 2;
     dctx.drawImage(src, 0, rowY, w, stripH, drawX, rowY, drawW, stripH + 1);
+  }
+  return dst;
+}
+
+// Horizontal keystone (a facade shot from one side): the same idea as
+// applyPerspective turned 90 degrees -- a stack of vertical strips, each
+// scaled vertically, so one side shrinks and the other grows, then scaled up
+// so even the shortest strip still fills the canvas height.
+function applyPerspectiveH(src, w, h, value, dstCanvas) {
+  if (!value) return src;
+  const dst = dstCanvas || _getScratch("B", w, h);
+  const dctx = dst.getContext("2d");
+  dctx.clearRect(0, 0, w, h);
+  const skew = (value / 100) * 0.5;
+  const overallScale = 1 / (1 - Math.abs(skew) / 2);
+  const STRIPS = Math.min(w, 240);
+  const stripW = w / STRIPS;
+  for (let i = 0; i < STRIPS; i++) {
+    const t = (i + 0.5) / STRIPS;
+    const colScale = (1 + skew * (t - 0.5)) * overallScale;
+    const colX = i * stripW;
+    const drawH = h * colScale;
+    const drawY = (h - drawH) / 2;
+    dctx.drawImage(src, colX, 0, stripW, h, colX, drawY, stripW + 1, drawH);
   }
   return dst;
 }
@@ -24101,12 +24137,12 @@ function applyRotation(ctx, src, w, h, rotationDeg) {
 // the source) when there's no rotation, perspective, or crop.
 function applyGeometryToCanvas(srcCv, geo) {
   geo = geo || {};
-  const rotation = geo.rotation || 0, perspective = geo.perspective || 0, crop = geo.crop;
+  const rotation = geo.rotation || 0, perspective = geo.perspective || 0, perspectiveH = geo.perspectiveH || 0, crop = geo.crop;
   const w = srcCv.width, h = srcCv.height;
   let cv = srcCv;
-  if (perspective) {
+  if (perspective || perspectiveH) {
     const p = document.createElement("canvas"); p.width = w; p.height = h;
-    cv = applyPerspective(cv, w, h, perspective, p);
+    cv = applyPerspective(cv, w, h, perspective, p, perspectiveH);
   }
   if (rotation) {
     const r = document.createElement("canvas"); r.width = w; r.height = h;
@@ -25108,7 +25144,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.26.2";
+const APP_VERSION = "2.27.0";
 const APP_BUILD = "2026-12-28 17:53";
 
 function App() {
@@ -25220,7 +25256,7 @@ function App() {
         const st=statsRef.current||imgStats;
         const fb=buildFallback(st), fx={};
         Object.entries(fb.adjustments||{}).forEach(([k,v])=>{ if(v.rec!==0) fx[k]=v.rec; });
-        const na={...blankAdj(),rotation:0,perspective:0,saturation:0,contrast:0,fade:0};
+        const na={...blankAdj(),rotation:0,perspective:0,perspectiveH:0,saturation:0,contrast:0,fade:0};
         Object.entries(fx).forEach(([k,v])=>{ na[k]=v; });
         const p1=speculatePreview(img,na,st);
         if(autoHDR) (p1||Promise.resolve()).then(()=>{ if(statsRef.current===st||imgStats===st) speculatePreview(img,computeHDRAdj(na,autoHDR,imgStats),imgStats); }).catch(()=>{});
@@ -25265,7 +25301,7 @@ function App() {
     // after a newer one has already started.
     let cancelled = false;
     const raf = requestAnimationFrame(async ()=>{
-      const { rotation, perspective, ...restAdj } = displayAdj;
+      const { rotation, perspective, perspectiveH, ...restAdj } = displayAdj;
       const key = JSON.stringify(restAdj);
       const cache = processedCacheRef.current;
       let processed;
@@ -25278,7 +25314,7 @@ function App() {
       }
       if (cancelled) return;
       const w = processed.width, h = processed.height;
-      const warped = applyPerspective(imageDataToCanvas(processed), w, h, perspective);
+      const warped = applyPerspective(imageDataToCanvas(processed), w, h, perspective, undefined, perspectiveH);
       const cv = canvasRef.current;
       if (isOrientIdentity(orient)) {
         // A previous quarter-turn may have left the canvas at swapped size.
@@ -25494,7 +25530,7 @@ function App() {
         if (currentAnalysis) {
           saveHist();
           setAdj(prevAdj => {
-            const na = { ...blankAdj(), rotation: prevAdj.rotation, perspective: prevAdj.perspective,
+            const na = { ...blankAdj(), rotation: prevAdj.rotation, perspective: prevAdj.perspective, perspectiveH: prevAdj.perspectiveH,
               saturation: prevAdj.saturation, contrast: prevAdj.contrast, fade: prevAdj.fade };
             // Apply every recommended value so the auto-correction matches
             // the per-parameter analysis values shown in the Original view,
@@ -25555,7 +25591,7 @@ function App() {
     // hdrRef), so switching looks swaps cleanly. Framing (straighten,
     // perspective) is kept from the current edit.
     if (!hdrRef.current || !lookBaseRef.current) lookBaseRef.current = adj;
-    const base = { ...lookBaseRef.current, rotation: adj.rotation, perspective: adj.perspective };
+    const base = { ...lookBaseRef.current, rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH };
     const m=computeHDRAdj(base, id, imgStats);
     hdrRef.current=id; setActiveHDR(id); setAdj(m);
     enhancedAdjRef.current = m; setHasEnhanced(true); setViewMode(null);
@@ -25699,7 +25735,7 @@ function App() {
       // it at the peak (same fix already applied to the zip-export path).
       _releasePixelScratch();
       const expW=processed.width, expH=processed.height;
-      const expWarped=applyPerspective(imageDataToCanvas(processed), expW, expH, exportAdj.perspective);
+      const expWarped=applyPerspective(imageDataToCanvas(processed), expW, expH, exportAdj.perspective, undefined, exportAdj.perspectiveH);
       // processed's backing buffer (a full extra copy of the full-res pixel
       // data) is fully consumed by imageDataToCanvas's putImageData above --
       // drop the reference and yield a tick so the GC has a chance to
@@ -26089,7 +26125,7 @@ function App() {
     // Like a look, a saved preset goes on the photo as it was before any look
     // (otherwise the previous look's hidden HDR settings stayed underneath
     // and the same preset looked different depending on what was on before).
-    const base = hdrRef.current && lookBaseRef.current ? { ...lookBaseRef.current, rotation: adj.rotation, perspective: adj.perspective } : adj;
+    const base = hdrRef.current && lookBaseRef.current ? { ...lookBaseRef.current, rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH } : adj;
     // ...with any earlier look/preset's hidden HDR settings cleared back to
     // the correction's own, so only this preset's settings apply.
     const clean = { ...base, hdrPop: 0, skyBlue: 0, buildPop: 0, hdrTone: (analyzedAdjRef.current && analyzedAdjRef.current.hdrTone) || 0 };
@@ -26283,7 +26319,7 @@ return (React.createElement("div",{role:"main",style:{display:"flex",flexDirecti
                   item("theme",theme==="light"?"moon":"sun",theme==="light"?"Dark mode":"Light mode",toggleTheme),
                   item("close","power","Close LensAI",closeApp,{danger:true}),
                 ].filter(Boolean);
-              })())))),React.createElement("div",{ref:frameRef,className:(batchOpen||presetsOpen||exportOpen||shareOpen)?"lx-still":undefined,style:{flex:1,display:"flex",alignItems:"center",justifyContent:"center",position:"relative",overflow:"hidden",background:!img?"var(--bg)":"var(--stage)",cursor:!img?"pointer":"default",minHeight:0},onClick:!img?()=>fileRef.current&&fileRef.current.click():undefined},!img&&React.createElement("div",{className:"lx-aurora","aria-hidden":true},React.createElement("i"),React.createElement("i"),React.createElement("i"),React.createElement("b")),React.createElement("div",{ref:compareWrapRef,style:frameFit?{position:"relative",overflow:"hidden",display:img?"inline-block":"none",width:frameFit.w,height:frameFit.h}:{position:"relative",display:img?"inline-block":"none",maxWidth:"100%",maxHeight:"100%"}},React.createElement("canvas",{ref:canvasRef,style:canvasBoxStyle}),img&&splitOn&&renderSplit(),img&&viewMode&&React.createElement("div",{style:{position:"absolute",top:8,left:8,background:"rgba(0,0,0,0.6)",color:"#fff",fontSize:11,fontWeight:800,letterSpacing:"0.1em",padding:"3px 8px",borderRadius:6,pointerEvents:"none"}},viewMode==="original"?"ORIGINAL":viewMode==="analyzed"?"CORRECTION":"HDR"),img&&panel==="crop"&&React.createElement(TransformOverlay,{crop,setCrop,rotation:adj.rotation||0,onRotation:v=>setAdj(p=>({...p,rotation:v})),perspective:adj.perspective||0,onPerspective:v=>setAdj(p=>({...p,perspective:v})),hidden:!!viewMode||splitOn})),img&&analyzed&&!splitOn&&(function(){
+              })())))),React.createElement("div",{ref:frameRef,className:(batchOpen||presetsOpen||exportOpen||shareOpen)?"lx-still":undefined,style:{flex:1,display:"flex",alignItems:"center",justifyContent:"center",position:"relative",overflow:"hidden",background:!img?"var(--bg)":"var(--stage)",cursor:!img?"pointer":"default",minHeight:0},onClick:!img?()=>fileRef.current&&fileRef.current.click():undefined},!img&&React.createElement("div",{className:"lx-aurora","aria-hidden":true},React.createElement("i"),React.createElement("i"),React.createElement("i"),React.createElement("b")),React.createElement("div",{ref:compareWrapRef,style:frameFit?{position:"relative",overflow:"hidden",display:img?"inline-block":"none",width:frameFit.w,height:frameFit.h}:{position:"relative",display:img?"inline-block":"none",maxWidth:"100%",maxHeight:"100%"}},React.createElement("canvas",{ref:canvasRef,style:canvasBoxStyle}),img&&splitOn&&renderSplit(),img&&viewMode&&React.createElement("div",{style:{position:"absolute",top:8,left:8,background:"rgba(0,0,0,0.6)",color:"#fff",fontSize:11,fontWeight:800,letterSpacing:"0.1em",padding:"3px 8px",borderRadius:6,pointerEvents:"none"}},viewMode==="original"?"ORIGINAL":viewMode==="analyzed"?"CORRECTION":"HDR"),img&&panel==="crop"&&React.createElement(TransformOverlay,{crop,setCrop,rotation:adj.rotation||0,onRotation:v=>setAdj(p=>({...p,rotation:v})),perspective:adj.perspective||0,onPerspective:v=>setAdj(p=>({...p,perspective:v})),perspectiveH:adj.perspectiveH||0,onPerspectiveH:v=>setAdj(p=>({...p,perspectiveH:v})),hidden:!!viewMode||splitOn})),img&&analyzed&&!splitOn&&(function(){
             // Segmented control: which version of the photo is on screen.
             // With no explicit choice the screen shows the latest edit, so
             // that segment is highlighted.
@@ -26790,6 +26826,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   const [editCrop,setEditCrop]=useState({x:0,y:0,w:1,h:1});
   const [editRot,setEditRot]=useState(0);
   const [editPersp,setEditPersp]=useState(0);
+  const [editPerspH,setEditPerspH]=useState(0);
   const [editGeoThumb,setEditGeoThumb]=useState(null);
   const editBaseImgRef=useRef({src:null,img:null});
   // Mirrors the single-photo editor's Original/Correction/HDR compare
@@ -27129,7 +27166,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
             cull:{flagged:!!r.cullFlags, reasons:r.cullFlags||[]},
           };
           const updated=await withScratchLock(()=>batchProcessFile(file, goalId, null, {applyCorrections:r.applyCorrections!==false,
-            framing:{crop:r.crop, rotation:(r.adj&&r.adj.rotation)||0, perspective:(r.adj&&r.adj.perspective)||0}}, analyzed));
+            framing:{crop:r.crop, rotation:(r.adj&&r.adj.rotation)||0, perspective:(r.adj&&r.adj.perspective)||0, perspectiveH:(r.adj&&r.adj.perspectiveH)||0}}, analyzed));
           updates.set(idx, {...updated, sig:r.sig, runGoal:r.runGoal, fileIndex:r.fileIndex});
         }catch(err){
           console.error("[LensAI] Bulk HDR apply failed:", file&&file.name, err);
@@ -27438,6 +27475,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
     setEditCrop(r.crop||{x:0,y:0,w:1,h:1});
     setEditRot((r.adj&&r.adj.rotation)||0);
     setEditPersp((r.adj&&r.adj.perspective)||0);
+    setEditPerspH((r.adj&&r.adj.perspectiveH)||0);
     editBaseImgRef.current={src:null,img:null};
   };
   const closeEdit=()=>{
@@ -27561,32 +27599,32 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   // framing onto (the grid thumb already has it applied).
   const editBaseThumb=(editPreview||{}).thumb||null;
   useEffect(()=>{
-    if(editIdx==null||editViewMode!==null||(!editRot&&!editPersp)||!editBaseThumb){ setEditGeoThumb(null); return; }
+    if(editIdx==null||editViewMode!==null||(!editRot&&!editPersp&&!editPerspH)||!editBaseThumb){ setEditGeoThumb(null); return; }
     let cancelled=false;
     const bake=(img)=>{
       if(cancelled) return;
       const w=img.naturalWidth,h=img.naturalHeight;
       const c=document.createElement("canvas"); c.width=w; c.height=h;
       c.getContext("2d").drawImage(img,0,0);
-      const out=applyGeometryToCanvas(c,{rotation:editRot,perspective:editPersp});
+      const out=applyGeometryToCanvas(c,{rotation:editRot,perspective:editPersp,perspectiveH:editPerspH});
       setEditGeoThumb(out.toDataURL("image/jpeg",0.82));
     };
     const cache=editBaseImgRef.current;
     if(cache.src===editBaseThumb&&cache.img){ bake(cache.img); }
     else{ const img=new Image(); img.onload=()=>{ editBaseImgRef.current={src:editBaseThumb,img}; bake(img); }; img.src=editBaseThumb; }
     return ()=>{ cancelled=true; };
-  },[editIdx,editViewMode,editBaseThumb,editRot,editPersp]);
+  },[editIdx,editViewMode,editBaseThumb,editRot,editPersp,editPerspH]);
 
-  const resetFraming=()=>{ setEditCrop({x:0,y:0,w:1,h:1}); setEditRot(0); setEditPersp(0); };
+  const resetFraming=()=>{ setEditCrop({x:0,y:0,w:1,h:1}); setEditRot(0); setEditPersp(0); setEditPerspH(0); };
   const saveEdit=async()=>{
     if(editIdx==null||!editPreview) return;
-    const geo={rotation:editRot,perspective:editPersp,crop:editCrop};
-    const adj={...editPreview.adj,rotation:editRot,perspective:editPersp};
+    const geo={rotation:editRot,perspective:editPersp,perspectiveH:editPerspH,crop:editCrop};
+    const adj={...editPreview.adj,rotation:editRot,perspective:editPersp,perspectiveH:editPerspH};
     let thumb=editPreview.thumb;
     // Bake the geometry (incl. crop) into the saved grid thumbnail so the
     // results grid reflects the framing; falls back to the un-cropped thumb
     // if the source image can't be decoded for any reason.
-    const hasGeo=editRot||editPersp||(editCrop&&(editCrop.x>0||editCrop.y>0||editCrop.w<1||editCrop.h<1));
+    const hasGeo=editRot||editPersp||editPerspH||(editCrop&&(editCrop.x>0||editCrop.y>0||editCrop.w<1||editCrop.h<1));
     if(hasGeo&&editPreview.thumb){
       try{
         thumb=await new Promise((resolve,reject)=>{
@@ -28037,7 +28075,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
           React.createElement(ZoomChip,{zoom:viewZoom.zoom,onReset:viewZoom.reset}),
           React.createElement("img",{ref:viewImgRef,alt:(editViewMode==="original"?"Original":editViewMode==="corrected"?"Corrected":"Enhanced")+" preview of "+((results[editIdx]&&results[editIdx].name)||"photo"),src:(editViewMode===null&&editGeoThumb)||(editViewMode==="original"&&editOrigThumb)||(editViewMode==="corrected"&&editCorrectedThumb)||(editPreview||results[editIdx]).thumb,style:{maxWidth:"100%",maxHeight:"50vh",width:"auto",height:"auto",objectFit:"contain",borderRadius:10,display:"block",background:"#000"}}),
           editBusy&&React.createElement("div",{style:{position:"absolute",top:8,right:8,display:"flex",alignItems:"center",gap:5,background:"rgba(0,0,0,0.6)",borderRadius:12,padding:"3px 9px",color:"#fff",fontSize:12,fontWeight:700}},React.createElement(Spin,null),"Updating..."),
-          editGeoOn&&editViewMode===null&&React.createElement(TransformOverlay,{crop:editCrop,setCrop:setEditCrop,rotation:editRot,onRotation:setEditRot,perspective:editPersp,onPerspective:setEditPersp,hidden:false}),
+          editGeoOn&&editViewMode===null&&React.createElement(TransformOverlay,{crop:editCrop,setCrop:setEditCrop,rotation:editRot,onRotation:setEditRot,perspective:editPersp,onPerspective:setEditPersp,perspectiveH:editPerspH,onPerspectiveH:setEditPerspH,hidden:false}),
           )
         ),
         // Crop / straighten / perspective controls -- same non-destructive
@@ -28052,7 +28090,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
               seg("original","Original",!!editOrigThumb),seg("corrected","Correction",!!editCorrectedThumb),seg(null,"HDR",true));
           })(),
           editGeoOn&&React.createElement("button",{onClick:resetFraming,style:{padding:"7px 12px",borderRadius:10,border:"1px solid "+BORD,background:"transparent",color:"var(--muted)",fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}},"Reset"),
-          editGeoOn&&React.createElement("span",{style:{fontSize:12,color:"var(--muted2)"}},"Drag box to crop · ⟲ rotate · ▱ perspective")
+          editGeoOn&&React.createElement("span",{style:{fontSize:12,color:"var(--muted2)"}},"Drag box to crop · ⟲ rotate · ↕ ↔ perspective")
         ),
         // Full breakdown of every correction actually applied to this photo
         // -- previously the only feedback here was the tiny "Auto: Food"
@@ -28115,8 +28153,8 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
                   React.createElement(AdjBars,{items:applied.map(a=>({id:a.id,label:a.label,color:a.color,value:adj[a.id]}))})
                 )
               : React.createElement("div",{style:{fontSize:12,color:"var(--muted2)"}},"No adjustments applied"),
-            !isOriginal&&(()=>{ const rr=editViewMode===null?editRot:(adj.rotation||0), pp=editViewMode===null?editPersp:(adj.perspective||0); if(!rr&&!pp) return null;
-              return React.createElement("div",{style:{display:"flex",alignItems:"center",gap:6,fontSize:12,fontWeight:600,color:"var(--text2)"}},React.createElement(Icon,{name:"crop",size:14}),"Framing: "+[rr?"straightened "+Math.abs(Math.round(rr*10)/10)+"°":null,pp?"upright verticals":null].filter(Boolean).join(", ")); })(),
+            !isOriginal&&(()=>{ const rr=editViewMode===null?editRot:(adj.rotation||0), pp=editViewMode===null?editPersp:(adj.perspective||0), ph=editViewMode===null?editPerspH:(adj.perspectiveH||0); if(!rr&&!pp&&!ph) return null;
+              return React.createElement("div",{style:{display:"flex",alignItems:"center",gap:6,fontSize:12,fontWeight:600,color:"var(--text2)"}},React.createElement(Icon,{name:"crop",size:14}),"Framing: "+[rr?"straightened "+Math.abs(Math.round(rr*10)/10)+"°":null,pp?"upright verticals":null,ph?"side angle corrected":null].filter(Boolean).join(", ")); })(),
             shown.qaFlags&&shown.qaFlags.length>0&&React.createElement("div",{style:{fontSize:12,color:ink("#f59e0b")}},"QA flags: "+shown.qaFlags.join(", ")),
             shown.cullFlags&&shown.cullFlags.length>0&&React.createElement("div",{style:{fontSize:12,color:ink("#ef4444")}},"Quality flags: "+shown.cullFlags.join(", "))
           );
@@ -28863,7 +28901,7 @@ function CollageAgent({ initialOrder, files, onClose, onShareCollage }) {
 // crop box/handles to frame the shot, the pill below it to straighten, and
 // the pill above it for perspective -- replaces the old Rotation/Perspective
 // slider chips so these are edited on the photo itself, not a separate control.
-function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspective,hidden}){
+function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspective,perspectiveH=0,onPerspectiveH,hidden}){
   const wrapRef = useRef(null);
   const dragRef = useRef(null);
   // Which guide set to draw: null (idle: faint rule-of-thirds in the crop
@@ -28873,17 +28911,18 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
   const [guide, setGuide] = useState(null);
   // Rotation/perspective can also change from the Crop panel's sliders; show
   // the alignment grid while they move and fade it ~0.9s after they stop.
-  const lastGeoRef = useRef([rotation, perspective]);
+  const lastGeoRef = useRef([rotation, perspective + "|" + perspectiveH]);
   const fadeRef = useRef(0);
   useEffect(()=>{
     const [r0,p0] = lastGeoRef.current;
-    lastGeoRef.current = [rotation, perspective];
-    if (r0 === rotation && p0 === perspective) return;
+    const pNow = perspective + "|" + perspectiveH;
+    lastGeoRef.current = [rotation, pNow];
+    if (r0 === rotation && p0 === pNow) return;
     if (dragRef.current) return;
     setGuide("level");
     clearTimeout(fadeRef.current);
     fadeRef.current = setTimeout(()=>setGuide(g=>g==="level"&&!dragRef.current?null:g), 900);
-  },[rotation, perspective]);
+  },[rotation, perspective, perspectiveH]);
   useEffect(()=>()=>clearTimeout(fadeRef.current),[]);
 
   const onMove = useCallback((e)=>{
@@ -28897,6 +28936,11 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
     if (d.type === "perspective") {
       const val = Math.max(-100, Math.min(100, Math.round(d.startVal + (e.clientX - d.startClientX) / 2)));
       onPerspective(val);
+      return;
+    }
+    if (d.type === "perspectiveH") {
+      const val = Math.max(-100, Math.min(100, Math.round(d.startVal + (e.clientX - d.startClientX) / 2)));
+      onPerspectiveH && onPerspectiveH(val);
       return;
     }
     const rect = d.rect;
@@ -28916,7 +28960,7 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
       if (d.type.includes("b")) { h = Math.max(MIN, Math.min(1 - sc.y, sc.h + dy)); }
     }
     setCrop({x,y,w,h});
-  },[onRotation,onPerspective,setCrop]);
+  },[onRotation,onPerspective,onPerspectiveH,setCrop]);
 
   const onUp = useCallback(()=>{ if (dragRef.current) { dragRef.current = null; setGuide(null); } },[]);
 
@@ -28933,10 +28977,10 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
       type, rect,
       startClientX: e.clientX, startClientY: e.clientY,
       startNX: (e.clientX-rect.left)/rect.width, startNY: (e.clientY-rect.top)/rect.height,
-      startCrop: crop, startVal: type==="rotate" ? rotation : perspective,
+      startCrop: crop, startVal: type==="rotate" ? rotation : type==="perspectiveH" ? perspectiveH : perspective,
     };
     clearTimeout(fadeRef.current);
-    setGuide(type==="rotate"||type==="perspective" ? "level" : "crop");
+    setGuide(type==="rotate"||type==="perspective"||type==="perspectiveH" ? "level" : "crop");
   };
 
   const handle = (leftPct,topPct,cursor,type) => React.createElement("div",{
@@ -28996,12 +29040,14 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
         padding:"4px 10px",borderRadius:12,background:"rgba(165,243,252,0.92)",color:"#0c4a6e",fontSize:10,
         fontWeight:800,cursor:"ew-resize",pointerEvents:"auto",touchAction:"none",whiteSpace:"nowrap",userSelect:"none"}
     },"⟲ "+(rotation>0?"+":"")+rotation+"°"),
-    React.createElement("div",{
-      onPointerDown:startDrag("perspective"),
-      style:{position:"absolute",left:cx+"%",top:top+"%",transform:"translate(-50%,30%)",
-        padding:"4px 10px",borderRadius:12,background:"rgba(148,163,184,0.92)",color:"#0f172a",fontSize:10,
-        fontWeight:800,cursor:"ew-resize",pointerEvents:"auto",touchAction:"none",whiteSpace:"nowrap",userSelect:"none"}
-    },"▱ "+(perspective>0?"+":"")+perspective)
+    // Two keystone pills side by side at the top of the crop box, each
+    // dragged left/right: ↕ corrects up/down tilt (converging verticals),
+    // ↔ corrects shooting a facade from one side.
+    React.createElement("div",{style:{position:"absolute",left:cx+"%",top:top+"%",transform:"translate(-50%,30%)",display:"flex",gap:6,pointerEvents:"none"}},
+      [["perspective",perspective,"\u2195","Up/down perspective"],["perspectiveH",perspectiveH,"\u2194","Left/right perspective"]].filter(([t])=>t!=="perspectiveH"||onPerspectiveH).map(([t,v,ic,lab])=>React.createElement("div",{key:t,role:"slider","aria-label":lab,"aria-valuemin":-100,"aria-valuemax":100,"aria-valuenow":v,tabIndex:0,
+        onKeyDown:e=>{ const step=e.key==="ArrowRight"?2:e.key==="ArrowLeft"?-2:0; if(!step) return; e.preventDefault(); const nv=Math.max(-100,Math.min(100,v+step)); if(t==="perspective") onPerspective(nv); else onPerspectiveH(nv); },
+        onPointerDown:startDrag(t),
+        style:{padding:"4px 10px",borderRadius:12,background:v?"rgba(165,180,252,0.95)":"rgba(148,163,184,0.92)",color:"#0f172a",fontSize:10,fontWeight:800,cursor:"ew-resize",pointerEvents:"auto",touchAction:"none",whiteSpace:"nowrap",userSelect:"none"}},ic+" "+(v>0?"+":"")+v)))
   );
 }
 
