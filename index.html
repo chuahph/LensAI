@@ -17354,7 +17354,7 @@ const SEV = {
   low:  { bg:"rgba(34,197,94,0.15)",  color:"#22c55e", label:"LOW"  },
 };
 
-const blankAdj = () => ({ ...Object.fromEntries(ADJUSTMENTS.map(a => [a.id, 0])), rotation: 0, perspective: 0, perspectiveH: 0 });
+const blankAdj = () => ({ ...Object.fromEntries(ADJUSTMENTS.map(a => [a.id, 0])), rotation: 0, perspective: 0, perspectiveH: 0, quad: null });
 const clamp    = v => v < 0 ? 0 : v > 255 ? 255 : v;
 const lerp     = (a, b, t) => a + (b - a) * t;
 // Auto-levels tone map (0..255 -> 0..255) for a washed-out photo, strength
@@ -21837,7 +21837,7 @@ async function renderAgent(data, adj, stats, crop, opts) {
   let outCv = document.createElement("canvas");
   outCv.width = processed.width; outCv.height = processed.height;
   outCv.getContext("2d").putImageData(processed, 0, 0);
-  outCv = applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, crop });
+  outCv = applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, quad: adj.quad, crop });
   // Thumbnail drawn before this function returns -- imageDataToCanvas
   // hands back a shared scratch canvas that the next sequential batch
   // item will redraw into, so nothing from outCv can be read lazily
@@ -21923,7 +21923,7 @@ async function renderFullCanvas(data, adj, stats, crop) {
   let outCv = imageDataToCanvas(processed);
   // Apply the same crop/straighten/perspective geometry the batch-edit
   // modal set on this result (no-op for results never opened for framing).
-  return applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, crop });
+  return applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, quad: adj.quad, crop });
 }
 async function renderFullFromData(data, adj, stats, crop) {
   const outCv = await renderFullCanvas(data, adj, stats, crop);
@@ -22027,7 +22027,7 @@ async function collageSourceCanvas(file, adj, stats, crop, maxDim) {
   if (typeof image.close === "function") image.close();
   const processed = await processPixels(data, adj, stats, { inPlace: true });
   let outCv = imageDataToCanvas(processed);
-  outCv = applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, crop });
+  outCv = applyGeometryToCanvas(outCv, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, quad: adj.quad, crop });
   return outCv;
 }
 // Draws `src` into the cell (x,y,w,h) starting from a "contain" base fit --
@@ -23001,7 +23001,7 @@ async function batchProcessFile(file, goalId, onStage, opts, analyzed) {
   // perspective set in the viewer) keeps that framing instead of resetting it.
   let crop = null;
   if (framing) {
-    finalAdj.rotation = framing.rotation || 0; finalAdj.perspective = framing.perspective || 0; finalAdj.perspectiveH = framing.perspectiveH || 0;
+    finalAdj.rotation = framing.rotation || 0; finalAdj.perspective = framing.perspective || 0; finalAdj.perspectiveH = framing.perspectiveH || 0; finalAdj.quad = framing.quad || null;
     if (framing.crop && (framing.crop.x > 0 || framing.crop.y > 0 || framing.crop.w < 1 || framing.crop.h < 1)) crop = framing.crop;
   }
   note("render");
@@ -23469,7 +23469,7 @@ let _statsIds = new WeakMap(), _statsNext = 1;
 function _specKey(adj, stats) {
   let sid = stats ? _statsIds.get(stats) : 0;
   if (stats && !sid) { sid = _statsNext++; _statsIds.set(stats, sid); }
-  return sid + "|" + Object.keys(adj).filter(k => adj[k] && k !== "rotation" && k !== "perspective" && k !== "perspectiveH").sort().map(k => k + ":" + adj[k]).join(",");
+  return sid + "|" + Object.keys(adj).filter(k => adj[k] && k !== "rotation" && k !== "perspective" && k !== "perspectiveH" && k !== "quad").sort().map(k => k + ":" + adj[k]).join(",");
 }
 function speculatePreview(src, adj, imgStats) {
   if (!src || !adj) return null;
@@ -23763,7 +23763,7 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim, opts)
     } else if (pool) _parkPreviewPool();
   }
   _releasePixelScratch();
-  return applyGeometryToCanvas(cv, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, crop });
+  return applyGeometryToCanvas(cv, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, quad: adj.quad, crop });
 }
 
 // Low-memory AND multi-core full-res render for phones (single-photo Save):
@@ -23829,7 +23829,7 @@ async function renderCanvasBandsParallel(image, adj, stats) {
   // Canvas A (the original) is no longer needed; free its backing store
   // before the geometry canvases are made.
   src.width = src.height = 1; _scratchA = null;
-  return applyGeometryToCanvas(dst, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH });
+  return applyGeometryToCanvas(dst, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, quad: adj.quad });
 }
 
 // Where the last phone save spent its time, shown on the batch Save card so
@@ -23910,7 +23910,7 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
           enc = await canvasLock(async () => {
             const id = new ImageData(new Uint8ClampedArray(processedBuf), w, h);
             let cv = imageDataToCanvas(id);
-            cv = applyGeometryToCanvas(cv, { rotation: r.adj.rotation, perspective: r.adj.perspective, perspectiveH: r.adj.perspectiveH, crop: r.crop });
+            cv = applyGeometryToCanvas(cv, { rotation: r.adj.rotation, perspective: r.adj.perspective, perspectiveH: r.adj.perspectiveH, quad: r.adj.quad, crop: r.crop });
             return await encodeCanvas(cv, zipPrefs);
           });
         } catch (err) {
@@ -24049,7 +24049,25 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
 // that even the narrowest strip still spans the full canvas width (so the
 // sides never show empty space -- excess on wider strips is simply clipped
 // by the canvas bounds).
+// Tilt up/down (perspectiveValue) and left/right (perspectiveH) as a true
+// perspective (projective) correction: the photo is re-projected from a
+// trapezoid inside it onto the full frame, so the far side is spread out and
+// the near side compressed the way a real tilt looks -- the old row/column
+// scaling only widened one end evenly, which read as a stretch. Sampling from
+// a trapezoid INSIDE the photo also means no empty edges, so no extra zoom.
+// Same sign convention and strength as before: +up/down enlarges the bottom.
+function tiltQuad(v, vh) {
+  const q = QUAD_IDENTITY.slice();
+  const inset = (val) => { const sk = Math.max(-0.95, Math.min(0.95, (val / 100) * 0.5)); const r = (1 - Math.abs(sk) / 2) / (1 + Math.abs(sk) / 2); return (1 - r) / 2; };
+  if (v) { const s = inset(v); if (v > 0) { q[4] -= s; q[6] += s; } else { q[0] += s; q[2] -= s; } }
+  if (vh) { const s = inset(vh); if (vh > 0) { q[3] += s; q[5] -= s; } else { q[1] += s; q[7] -= s; } }
+  return q;
+}
 function applyPerspective(src, w, h, perspectiveValue, dstCanvas, perspectiveH) {
+  if (!perspectiveValue && !perspectiveH) return src;
+  return applyQuadWarp(src, w, h, tiltQuad(perspectiveValue || 0, perspectiveH || 0), dstCanvas);
+}
+function _applyPerspectiveStrips(src, w, h, perspectiveValue, dstCanvas, perspectiveH) {
   if (perspectiveH) {
     // Horizontal keystone first (into its own canvas), then the vertical one.
     const tmp = document.createElement("canvas"); tmp.width = w; tmp.height = h;
@@ -24058,7 +24076,7 @@ function applyPerspective(src, w, h, perspectiveValue, dstCanvas, perspectiveH) 
       if (!dstCanvas) return hv;
       const dc = dstCanvas.getContext("2d"); dc.clearRect(0, 0, w, h); dc.drawImage(hv, 0, 0); _freeCanvas(hv); return dstCanvas;
     }
-    const out = applyPerspective(hv, w, h, perspectiveValue, dstCanvas);
+    const out = _applyPerspectiveStrips(hv, w, h, perspectiveValue, dstCanvas);
     _freeCanvas(hv);
     return out;
   }
@@ -24082,6 +24100,81 @@ function applyPerspective(src, w, h, perspectiveValue, dstCanvas, perspectiveH) 
     const drawW = w * rowScale;
     const drawX = (w - drawW) / 2;
     dctx.drawImage(src, 0, rowY, w, stripH, drawX, rowY, drawW, stripH + 1);
+  }
+  return dst;
+}
+
+// Free 4-corner stretch ("Corners" in Crop). quad = [x0,y0, x1,y1, x2,y2,
+// x3,y3]: where the output's top-left, top-right, bottom-right and
+// bottom-left corners come from in the source, as 0..1 fractions -- the user
+// drags 4 dots onto the corners of something that should be a rectangle
+// (a facade, sign, document) and that area is stretched to fill the frame.
+// The projective map (unit square -> quad, Heckbert) is drawn as a mesh of
+// small triangles, each an exact affine drawImage, so it runs on any canvas
+// and needs no full-size pixel buffers (important at 48MP on an iPhone).
+const QUAD_IDENTITY = [0, 0, 1, 0, 1, 1, 0, 1];
+function isIdentityQuad(q) { return !q || q.length !== 8 || q.every((v, i) => Math.abs(v - QUAD_IDENTITY[i]) < 1e-4); }
+function _quadMap(q, w, h) {
+  const x0 = q[0] * w, y0 = q[1] * h, x1 = q[2] * w, y1 = q[3] * h, x2 = q[4] * w, y2 = q[5] * h, x3 = q[6] * w, y3 = q[7] * h;
+  const dx1 = x1 - x2, dx2 = x3 - x2, dx3 = x0 - x1 + x2 - x3, dy1 = y1 - y2, dy2 = y3 - y2, dy3 = y0 - y1 + y2 - y3;
+  let a, b, c, d, e, f, g = 0, k = 0;
+  const den = dx1 * dy2 - dx2 * dy1;
+  if ((Math.abs(dx3) < 1e-9 && Math.abs(dy3) < 1e-9) || Math.abs(den) < 1e-12) {
+    a = x1 - x0; b = x3 - x0; c = x0; d = y1 - y0; e = y3 - y0; f = y0;
+  } else {
+    g = (dx3 * dy2 - dx2 * dy3) / den; k = (dx1 * dy3 - dx3 * dy1) / den;
+    a = x1 - x0 + g * x1; b = x3 - x0 + k * x3; c = x0; d = y1 - y0 + g * y1; e = y3 - y0 + k * y3; f = y0;
+  }
+  return (u, v) => { const z = g * u + k * v + 1; return [(a * u + b * v + c) / z, (d * u + e * v + f) / z]; };
+}
+function applyQuadWarp(src, w, h, quad, dstCanvas) {
+  if (isIdentityQuad(quad)) return src;
+  const dst = dstCanvas || (() => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; })();
+  const ctx = dst.getContext("2d");
+  ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, w, h); ctx.restore();
+  const map = _quadMap(quad, w, h), N = 16;
+  const P = [];
+  for (let j = 0; j <= N; j++) { const row = []; for (let i = 0; i <= N; i++) row.push(map(i / N, j / N)); P.push(row); }
+  const tri = (s0, s1, s2, d0, d1, d2, cell) => {
+    const den = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s2[0] - s0[0]) * (s1[1] - s0[1]);
+    if (Math.abs(den) < 1e-9) return;
+    const A = ((d1[0] - d0[0]) * (s2[1] - s0[1]) - (d2[0] - d0[0]) * (s1[1] - s0[1])) / den;
+    const C = ((d2[0] - d0[0]) * (s1[0] - s0[0]) - (d1[0] - d0[0]) * (s2[0] - s0[0])) / den;
+    const B = ((d1[1] - d0[1]) * (s2[1] - s0[1]) - (d2[1] - d0[1]) * (s1[1] - s0[1])) / den;
+    const D = ((d2[1] - d0[1]) * (s1[0] - s0[0]) - (d1[1] - d0[1]) * (s2[0] - s0[0])) / den;
+    const E = d0[0] - A * s0[0] - C * s0[1], F = d0[1] - B * s0[0] - D * s0[1];
+    ctx.save();
+    ctx.beginPath();
+    if (cell) {
+      // Base pass: this triangle's mapping, clipped to its whole grid cell
+      // (axis-aligned, grown 1px) -- adjacent cells overlap fully, so the
+      // canvas is opaque everywhere before the exact triangles go on top.
+      ctx.rect(cell[0] - 1, cell[1] - 1, cell[2] + 2, cell[3] + 2);
+    } else {
+      // Clip to the destination triangle, grown ~0.7px about its centre so
+      // neighbouring triangles overlap; any antialiased seam left now falls
+      // on the near-identical base pass, not on transparency.
+      const cx = (d0[0] + d1[0] + d2[0]) / 3, cy = (d0[1] + d1[1] + d2[1]) / 3;
+      const grow = (p) => { const vx = p[0] - cx, vy = p[1] - cy, L = Math.hypot(vx, vy) || 1; return [p[0] + vx / L * 0.7, p[1] + vy / L * 0.7]; };
+      const g0 = grow(d0), g1 = grow(d1), g2 = grow(d2);
+      ctx.moveTo(g0[0], g0[1]); ctx.lineTo(g1[0], g1[1]); ctx.lineTo(g2[0], g2[1]); ctx.closePath();
+    }
+    ctx.clip();
+    ctx.setTransform(A, B, C, D, E, F);
+    // Only the source pixels this triangle needs (plus a margin).
+    const sx = Math.max(0, Math.floor(Math.min(s0[0], s1[0], s2[0])) - 2), sy = Math.max(0, Math.floor(Math.min(s0[1], s1[1], s2[1])) - 2);
+    const ex = Math.min(w, Math.ceil(Math.max(s0[0], s1[0], s2[0])) + 2), ey = Math.min(h, Math.ceil(Math.max(s0[1], s1[1], s2[1])) + 2);
+    if (ex > sx && ey > sy) ctx.drawImage(src, sx, sy, ex - sx, ey - sy, sx, sy, ex - sx, ey - sy);
+    ctx.restore();
+  };
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const d00 = [i * w / N, j * h / N], d10 = [(i + 1) * w / N, j * h / N], d11 = [(i + 1) * w / N, (j + 1) * h / N];
+    tri(P[j][i], P[j][i + 1], P[j + 1][i + 1], d00, d10, d11, [d00[0], d00[1], w / N, h / N]);
+  }
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const d00 = [i * w / N, j * h / N], d10 = [(i + 1) * w / N, j * h / N], d01 = [i * w / N, (j + 1) * h / N], d11 = [(i + 1) * w / N, (j + 1) * h / N];
+    tri(P[j][i], P[j][i + 1], P[j + 1][i + 1], d00, d10, d11);
+    tri(P[j][i], P[j + 1][i + 1], P[j + 1][i], d00, d11, d01);
   }
   return dst;
 }
@@ -24140,9 +24233,12 @@ function applyGeometryToCanvas(srcCv, geo) {
   const rotation = geo.rotation || 0, perspective = geo.perspective || 0, perspectiveH = geo.perspectiveH || 0, crop = geo.crop;
   const w = srcCv.width, h = srcCv.height;
   let cv = srcCv;
+  if (!isIdentityQuad(geo.quad)) cv = applyQuadWarp(cv, w, h, geo.quad);
   if (perspective || perspectiveH) {
     const p = document.createElement("canvas"); p.width = w; p.height = h;
+    const prev = cv;
     cv = applyPerspective(cv, w, h, perspective, p, perspectiveH);
+    if (prev !== srcCv && prev !== cv) _freeCanvas(prev);
   }
   if (rotation) {
     const r = document.createElement("canvas"); r.width = w; r.height = h;
@@ -25144,7 +25240,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.27.1";
+const APP_VERSION = "2.28.0";
 const APP_BUILD = "2026-12-28 19:40";
 
 function App() {
@@ -25206,6 +25302,10 @@ function App() {
   const origCanvasRef = useRef(null);
   const splitDragRef  = useRef(false);
   const [panel,     setPanel]     = useState(null);  // null|"crop" -- inline tool panel under the photo
+  // Crop > Corners: placing the 4 free-stretch dots (photo shown unwarped).
+  const [quadMode, setQuadMode] = useState(false);
+  const quadModeRef = useRef(false); quadModeRef.current = quadMode;
+  useEffect(()=>{ if(panel!=="crop") setQuadMode(false); },[panel]);
   // Pinch zoom on the photo (off while cropping or split-comparing). Zoom is
   // kept when switching Original / Correction / HDR, so the same spot can be
   // compared up close; a new photo resets it.
@@ -25256,7 +25356,7 @@ function App() {
         const st=statsRef.current||imgStats;
         const fb=buildFallback(st), fx={};
         Object.entries(fb.adjustments||{}).forEach(([k,v])=>{ if(v.rec!==0) fx[k]=v.rec; });
-        const na={...blankAdj(),rotation:0,perspective:0,perspectiveH:0,saturation:0,contrast:0,fade:0};
+        const na={...blankAdj(),rotation:0,perspective:0,perspectiveH:0,quad:null,saturation:0,contrast:0,fade:0};
         Object.entries(fx).forEach(([k,v])=>{ na[k]=v; });
         const p1=speculatePreview(img,na,st);
         if(autoHDR) (p1||Promise.resolve()).then(()=>{ if(statsRef.current===st||imgStats===st) speculatePreview(img,computeHDRAdj(na,autoHDR,imgStats),imgStats); }).catch(()=>{});
@@ -25301,7 +25401,7 @@ function App() {
     // after a newer one has already started.
     let cancelled = false;
     const raf = requestAnimationFrame(async ()=>{
-      const { rotation, perspective, perspectiveH, ...restAdj } = displayAdj;
+      const { rotation, perspective, perspectiveH, quad, ...restAdj } = displayAdj;
       const key = JSON.stringify(restAdj);
       const cache = processedCacheRef.current;
       let processed;
@@ -25314,22 +25414,27 @@ function App() {
       }
       if (cancelled) return;
       const w = processed.width, h = processed.height;
-      const warped = applyPerspective(imageDataToCanvas(processed), w, h, perspective, undefined, perspectiveH);
+      // While placing the Corners dots the photo is shown with no geometry, so
+      // the dots line up with what's actually in it.
+      const qm = quadModeRef.current;
+      let based = imageDataToCanvas(processed);
+      if (!qm && !isIdentityQuad(quad)) based = applyQuadWarp(based, w, h, quad);
+      const warped = qm ? based : applyPerspective(based, w, h, perspective, undefined, perspectiveH);
       const cv = canvasRef.current;
       if (isOrientIdentity(orient)) {
         // A previous quarter-turn may have left the canvas at swapped size.
         if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
-        applyRotation(ctx, warped, w, h, rotation);
+        applyRotation(ctx, warped, w, h, qm ? 0 : rotation);
       } else {
         // Straighten into a temp canvas first, then quarter-turn/mirror onto
         // the visible canvas (orientCanvas resizes it to the turned shape).
         const tmp = document.createElement("canvas"); tmp.width = w; tmp.height = h;
-        applyRotation(tmp.getContext("2d"), warped, w, h, rotation);
+        applyRotation(tmp.getContext("2d"), warped, w, h, qm ? 0 : rotation);
         orientCanvas(tmp, orient, cv);
       }
     });
     return ()=>{ cancelled = true; cancelAnimationFrame(raf); };
-  },[displayAdj,img,orient]);
+  },[displayAdj,img,orient,quadMode]);
 
   // Draws the unedited photo (same quarter-turn/mirror, no adjustments) for
   // the before/after split view. img is the preview-size ImageData, so this
@@ -25530,7 +25635,7 @@ function App() {
         if (currentAnalysis) {
           saveHist();
           setAdj(prevAdj => {
-            const na = { ...blankAdj(), rotation: prevAdj.rotation, perspective: prevAdj.perspective, perspectiveH: prevAdj.perspectiveH,
+            const na = { ...blankAdj(), rotation: prevAdj.rotation, perspective: prevAdj.perspective, perspectiveH: prevAdj.perspectiveH, quad: prevAdj.quad,
               saturation: prevAdj.saturation, contrast: prevAdj.contrast, fade: prevAdj.fade };
             // Apply every recommended value so the auto-correction matches
             // the per-parameter analysis values shown in the Original view,
@@ -25591,7 +25696,7 @@ function App() {
     // hdrRef), so switching looks swaps cleanly. Framing (straighten,
     // perspective) is kept from the current edit.
     if (!hdrRef.current || !lookBaseRef.current) lookBaseRef.current = adj;
-    const base = { ...lookBaseRef.current, rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH };
+    const base = { ...lookBaseRef.current, rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, quad: adj.quad };
     const m=computeHDRAdj(base, id, imgStats);
     hdrRef.current=id; setActiveHDR(id); setAdj(m);
     enhancedAdjRef.current = m; setHasEnhanced(true); setViewMode(null);
@@ -25735,7 +25840,9 @@ function App() {
       // it at the peak (same fix already applied to the zip-export path).
       _releasePixelScratch();
       const expW=processed.width, expH=processed.height;
-      const expWarped=applyPerspective(imageDataToCanvas(processed), expW, expH, exportAdj.perspective, undefined, exportAdj.perspectiveH);
+      let expBase=imageDataToCanvas(processed);
+      if(!isIdentityQuad(exportAdj.quad)) expBase=applyQuadWarp(expBase, expW, expH, exportAdj.quad);
+      const expWarped=applyPerspective(expBase, expW, expH, exportAdj.perspective, undefined, exportAdj.perspectiveH);
       // processed's backing buffer (a full extra copy of the full-res pixel
       // data) is fully consumed by imageDataToCanvas's putImageData above --
       // drop the reference and yield a tick so the GC has a chance to
@@ -26125,7 +26232,7 @@ function App() {
     // Like a look, a saved preset goes on the photo as it was before any look
     // (otherwise the previous look's hidden HDR settings stayed underneath
     // and the same preset looked different depending on what was on before).
-    const base = hdrRef.current && lookBaseRef.current ? { ...lookBaseRef.current, rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH } : adj;
+    const base = hdrRef.current && lookBaseRef.current ? { ...lookBaseRef.current, rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, quad: adj.quad } : adj;
     // ...with any earlier look/preset's hidden HDR settings cleared back to
     // the correction's own, so only this preset's settings apply.
     const clean = { ...base, hdrPop: 0, skyBlue: 0, buildPop: 0, hdrTone: (analyzedAdjRef.current && analyzedAdjRef.current.hdrTone) || 0 };
@@ -26184,7 +26291,14 @@ function App() {
           React.createElement("span",{style:{display:"block",width:bw,height:bh,border:"2px "+(r.r?"solid":"dashed")+" currentColor",borderRadius:3}}),r.label);
       }),
       React.createElement("button",{onClick:rotate90,"aria-label":"Rotate 90 degrees",style:{height:60,borderRadius:12,border:"1px solid var(--bord)",background:"var(--surf2)",color:"var(--text2)",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:5,fontFamily:"inherit",fontSize:12,fontWeight:700,cursor:"pointer"}},React.createElement(Icon,{name:"rotate"}),"90°"),
-      React.createElement("button",{onClick:flipH,"aria-pressed":orient.flip,"aria-label":"Flip left to right",style:{height:60,borderRadius:12,border:"1px solid "+(orient.flip?"var(--accent)":"var(--bord)"),background:orient.flip?"var(--accent-soft)":"var(--surf2)",color:orient.flip?"var(--accent-text)":"var(--text2)",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:5,fontFamily:"inherit",fontSize:12,fontWeight:700,cursor:"pointer"}},React.createElement(Icon,{name:"flip"}),"Flip")));
+      React.createElement("button",{onClick:flipH,"aria-pressed":orient.flip,"aria-label":"Flip left to right",style:{height:60,borderRadius:12,border:"1px solid "+(orient.flip?"var(--accent)":"var(--bord)"),background:orient.flip?"var(--accent-soft)":"var(--surf2)",color:orient.flip?"var(--accent-text)":"var(--text2)",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:5,fontFamily:"inherit",fontSize:12,fontWeight:700,cursor:"pointer"}},React.createElement(Icon,{name:"flip"}),"Flip")),
+    // Free 4-corner stretch.
+    React.createElement("div",{style:{display:"flex",alignItems:"center",gap:8}},
+      React.createElement("button",{onClick:()=>{ if(!quadMode){ saveHist(); setAdj(p=>({...p,quad:isIdentityQuad(p.quad)?QUAD_IDENTITY.slice():p.quad})); } setQuadMode(m=>!m); },"aria-pressed":quadMode,style:{height:40,padding:"0 14px",borderRadius:12,border:"1px solid "+(quadMode?"var(--accent)":"var(--bord)"),background:quadMode?"var(--accent)":"var(--surf2)",color:quadMode?"#fff":"var(--text2)",display:"flex",alignItems:"center",gap:7,fontFamily:"inherit",fontSize:13,fontWeight:800,cursor:"pointer"}},
+        React.createElement("svg",{width:16,height:16,viewBox:"0 0 16 16","aria-hidden":true},React.createElement("path",{d:"M2 3 L13 1.5 L14.5 13 L1.5 14 Z",fill:"none",stroke:"currentColor",strokeWidth:1.6,strokeLinejoin:"round"}),[[2,3],[13,1.5],[14.5,13],[1.5,14]].map(([x,y],i)=>React.createElement("circle",{key:i,cx:x,cy:y,r:1.8,fill:"currentColor"}))),
+        quadMode?"Done":"Corners"),
+      !isIdentityQuad(adj.quad)&&React.createElement("button",{onClick:()=>{ saveHist(); setAdj(p=>({...p,quad:null})); setQuadMode(false); },style:{height:40,padding:"0 12px",borderRadius:12,border:"1px solid var(--bord)",background:"var(--surf2)",color:"var(--text2)",fontFamily:"inherit",fontSize:13,fontWeight:700,cursor:"pointer"}},"Reset corners"),
+      React.createElement("span",{style:{fontSize:12,color:"var(--muted2)",lineHeight:1.3,flex:1,minWidth:0}},quadMode?"Drag the 4 dots onto corners that should be square":"Free stretch: pull each corner")));
 
   const renderPresetsSheet=()=>sheetBackdrop(()=>setPresetsOpen(false),[
     React.createElement(React.Fragment,{key:"h"},sheetHeader("My Presets",()=>setPresetsOpen(false))),
@@ -26319,7 +26433,7 @@ return (React.createElement("div",{role:"main",style:{display:"flex",flexDirecti
                   item("theme",theme==="light"?"moon":"sun",theme==="light"?"Dark mode":"Light mode",toggleTheme),
                   item("close","power","Close LensAI",closeApp,{danger:true}),
                 ].filter(Boolean);
-              })())))),React.createElement("div",{ref:frameRef,className:(batchOpen||presetsOpen||exportOpen||shareOpen)?"lx-still":undefined,style:{flex:1,display:"flex",alignItems:"center",justifyContent:"center",position:"relative",overflow:"hidden",background:!img?"var(--bg)":"var(--stage)",cursor:!img?"pointer":"default",minHeight:0},onClick:!img?()=>fileRef.current&&fileRef.current.click():undefined},!img&&React.createElement("div",{className:"lx-aurora","aria-hidden":true},React.createElement("i"),React.createElement("i"),React.createElement("i"),React.createElement("b")),React.createElement("div",{ref:compareWrapRef,style:frameFit?{position:"relative",overflow:"hidden",display:img?"inline-block":"none",width:frameFit.w,height:frameFit.h}:{position:"relative",display:img?"inline-block":"none",maxWidth:"100%",maxHeight:"100%"}},React.createElement("canvas",{ref:canvasRef,style:canvasBoxStyle}),img&&splitOn&&renderSplit(),img&&viewMode&&React.createElement("div",{style:{position:"absolute",top:8,left:8,background:"rgba(0,0,0,0.6)",color:"#fff",fontSize:11,fontWeight:800,letterSpacing:"0.1em",padding:"3px 8px",borderRadius:6,pointerEvents:"none"}},viewMode==="original"?"ORIGINAL":viewMode==="analyzed"?"CORRECTION":"HDR"),img&&panel==="crop"&&React.createElement(TransformOverlay,{crop,setCrop,rotation:adj.rotation||0,onRotation:v=>setAdj(p=>({...p,rotation:v})),perspective:adj.perspective||0,onPerspective:v=>setAdj(p=>({...p,perspective:v})),perspectiveH:adj.perspectiveH||0,onPerspectiveH:v=>setAdj(p=>({...p,perspectiveH:v})),hidden:!!viewMode||splitOn})),img&&analyzed&&!splitOn&&(function(){
+              })())))),React.createElement("div",{ref:frameRef,className:(batchOpen||presetsOpen||exportOpen||shareOpen)?"lx-still":undefined,style:{flex:1,display:"flex",alignItems:"center",justifyContent:"center",position:"relative",overflow:"hidden",background:!img?"var(--bg)":"var(--stage)",cursor:!img?"pointer":"default",minHeight:0},onClick:!img?()=>fileRef.current&&fileRef.current.click():undefined},!img&&React.createElement("div",{className:"lx-aurora","aria-hidden":true},React.createElement("i"),React.createElement("i"),React.createElement("i"),React.createElement("b")),React.createElement("div",{ref:compareWrapRef,style:frameFit?{position:"relative",overflow:"hidden",display:img?"inline-block":"none",width:frameFit.w,height:frameFit.h}:{position:"relative",display:img?"inline-block":"none",maxWidth:"100%",maxHeight:"100%"}},React.createElement("canvas",{ref:canvasRef,style:canvasBoxStyle}),img&&splitOn&&renderSplit(),img&&viewMode&&React.createElement("div",{style:{position:"absolute",top:8,left:8,background:"rgba(0,0,0,0.6)",color:"#fff",fontSize:11,fontWeight:800,letterSpacing:"0.1em",padding:"3px 8px",borderRadius:6,pointerEvents:"none"}},viewMode==="original"?"ORIGINAL":viewMode==="analyzed"?"CORRECTION":"HDR"),img&&panel==="crop"&&React.createElement(TransformOverlay,{crop,setCrop,rotation:adj.rotation||0,onRotation:v=>setAdj(p=>({...p,rotation:v})),perspective:adj.perspective||0,onPerspective:v=>setAdj(p=>({...p,perspective:v})),perspectiveH:adj.perspectiveH||0,onPerspectiveH:v=>setAdj(p=>({...p,perspectiveH:v})),quadMode,quad:adj.quad,onQuad:q=>setAdj(p=>({...p,quad:q})),hidden:!!viewMode||splitOn})),img&&analyzed&&!splitOn&&(function(){
             // Segmented control: which version of the photo is on screen.
             // With no explicit choice the screen shows the latest edit, so
             // that segment is highlighted.
@@ -26827,6 +26941,8 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   const [editRot,setEditRot]=useState(0);
   const [editPersp,setEditPersp]=useState(0);
   const [editPerspH,setEditPerspH]=useState(0);
+  const [editQuad,setEditQuad]=useState(null);
+  const [editQuadMode,setEditQuadMode]=useState(false);
   const [editGeoThumb,setEditGeoThumb]=useState(null);
   const editBaseImgRef=useRef({src:null,img:null});
   // Mirrors the single-photo editor's Original/Correction/HDR compare
@@ -27166,7 +27282,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
             cull:{flagged:!!r.cullFlags, reasons:r.cullFlags||[]},
           };
           const updated=await withScratchLock(()=>batchProcessFile(file, goalId, null, {applyCorrections:r.applyCorrections!==false,
-            framing:{crop:r.crop, rotation:(r.adj&&r.adj.rotation)||0, perspective:(r.adj&&r.adj.perspective)||0, perspectiveH:(r.adj&&r.adj.perspectiveH)||0}}, analyzed));
+            framing:{crop:r.crop, rotation:(r.adj&&r.adj.rotation)||0, perspective:(r.adj&&r.adj.perspective)||0, perspectiveH:(r.adj&&r.adj.perspectiveH)||0, quad:(r.adj&&r.adj.quad)||null}}, analyzed));
           updates.set(idx, {...updated, sig:r.sig, runGoal:r.runGoal, fileIndex:r.fileIndex});
         }catch(err){
           console.error("[LensAI] Bulk HDR apply failed:", file&&file.name, err);
@@ -27476,6 +27592,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
     setEditRot((r.adj&&r.adj.rotation)||0);
     setEditPersp((r.adj&&r.adj.perspective)||0);
     setEditPerspH((r.adj&&r.adj.perspectiveH)||0);
+    setEditQuad((r.adj&&r.adj.quad)||null); setEditQuadMode(false);
     editBaseImgRef.current={src:null,img:null};
   };
   const closeEdit=()=>{
@@ -27599,32 +27716,33 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
   // framing onto (the grid thumb already has it applied).
   const editBaseThumb=(editPreview||{}).thumb||null;
   useEffect(()=>{
-    if(editIdx==null||editViewMode!==null||(!editRot&&!editPersp&&!editPerspH)||!editBaseThumb){ setEditGeoThumb(null); return; }
+    if(editIdx==null||editViewMode!==null||editQuadMode||(!editRot&&!editPersp&&!editPerspH&&isIdentityQuad(editQuad))||!editBaseThumb){ setEditGeoThumb(null); return; }
     let cancelled=false;
     const bake=(img)=>{
       if(cancelled) return;
       const w=img.naturalWidth,h=img.naturalHeight;
       const c=document.createElement("canvas"); c.width=w; c.height=h;
       c.getContext("2d").drawImage(img,0,0);
-      const out=applyGeometryToCanvas(c,{rotation:editRot,perspective:editPersp,perspectiveH:editPerspH});
+      const out=applyGeometryToCanvas(c,{rotation:editRot,perspective:editPersp,perspectiveH:editPerspH,quad:editQuad});
       setEditGeoThumb(out.toDataURL("image/jpeg",0.82));
     };
     const cache=editBaseImgRef.current;
     if(cache.src===editBaseThumb&&cache.img){ bake(cache.img); }
     else{ const img=new Image(); img.onload=()=>{ editBaseImgRef.current={src:editBaseThumb,img}; bake(img); }; img.src=editBaseThumb; }
     return ()=>{ cancelled=true; };
-  },[editIdx,editViewMode,editBaseThumb,editRot,editPersp,editPerspH]);
+  },[editIdx,editViewMode,editBaseThumb,editRot,editPersp,editPerspH,editQuad,editQuadMode]);
 
-  const resetFraming=()=>{ setEditCrop({x:0,y:0,w:1,h:1}); setEditRot(0); setEditPersp(0); setEditPerspH(0); };
+  const resetFraming=()=>{ setEditCrop({x:0,y:0,w:1,h:1}); setEditRot(0); setEditPersp(0); setEditPerspH(0); setEditQuad(null); setEditQuadMode(false); };
   const saveEdit=async()=>{
     if(editIdx==null||!editPreview) return;
-    const geo={rotation:editRot,perspective:editPersp,perspectiveH:editPerspH,crop:editCrop};
-    const adj={...editPreview.adj,rotation:editRot,perspective:editPersp,perspectiveH:editPerspH};
+    const q=isIdentityQuad(editQuad)?null:editQuad;
+    const geo={rotation:editRot,perspective:editPersp,perspectiveH:editPerspH,quad:q,crop:editCrop};
+    const adj={...editPreview.adj,rotation:editRot,perspective:editPersp,perspectiveH:editPerspH,quad:q};
     let thumb=editPreview.thumb;
     // Bake the geometry (incl. crop) into the saved grid thumbnail so the
     // results grid reflects the framing; falls back to the un-cropped thumb
     // if the source image can't be decoded for any reason.
-    const hasGeo=editRot||editPersp||editPerspH||(editCrop&&(editCrop.x>0||editCrop.y>0||editCrop.w<1||editCrop.h<1));
+    const hasGeo=editRot||editPersp||editPerspH||!isIdentityQuad(editQuad)||(editCrop&&(editCrop.x>0||editCrop.y>0||editCrop.w<1||editCrop.h<1));
     if(hasGeo&&editPreview.thumb){
       try{
         thumb=await new Promise((resolve,reject)=>{
@@ -28075,13 +28193,13 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
           React.createElement(ZoomChip,{zoom:viewZoom.zoom,onReset:viewZoom.reset}),
           React.createElement("img",{ref:viewImgRef,alt:(editViewMode==="original"?"Original":editViewMode==="corrected"?"Corrected":"Enhanced")+" preview of "+((results[editIdx]&&results[editIdx].name)||"photo"),src:(editViewMode===null&&editGeoThumb)||(editViewMode==="original"&&editOrigThumb)||(editViewMode==="corrected"&&editCorrectedThumb)||(editPreview||results[editIdx]).thumb,style:{maxWidth:"100%",maxHeight:"50vh",width:"auto",height:"auto",objectFit:"contain",borderRadius:10,display:"block",background:"#000"}}),
           editBusy&&React.createElement("div",{style:{position:"absolute",top:8,right:8,display:"flex",alignItems:"center",gap:5,background:"rgba(0,0,0,0.6)",borderRadius:12,padding:"3px 9px",color:"#fff",fontSize:12,fontWeight:700}},React.createElement(Spin,null),"Updating..."),
-          editGeoOn&&editViewMode===null&&React.createElement(TransformOverlay,{crop:editCrop,setCrop:setEditCrop,rotation:editRot,onRotation:setEditRot,perspective:editPersp,onPerspective:setEditPersp,perspectiveH:editPerspH,onPerspectiveH:setEditPerspH,hidden:false}),
+          editGeoOn&&editViewMode===null&&React.createElement(TransformOverlay,{crop:editCrop,setCrop:setEditCrop,rotation:editRot,onRotation:setEditRot,perspective:editPersp,onPerspective:setEditPersp,perspectiveH:editPerspH,onPerspectiveH:setEditPerspH,quadMode:editQuadMode,quad:editQuad,onQuad:setEditQuad,hidden:false}),
           )
         ),
         // Crop / straighten / perspective controls -- same non-destructive
         // geometry as the single-photo editor, applied per batch photo.
         React.createElement("div",{style:{display:"flex",gap:8,alignItems:"center",flexWrap:editGeoOn?"wrap":"nowrap"}},
-          React.createElement("button",{onClick:()=>{ setEditViewMode(null); setEditGeoOn(v=>!v); },"aria-label":editGeoOn?"Done framing":"Crop & Straighten",title:"Crop & Straighten",style:{display:"flex",alignItems:"center",justifyContent:"center",gap:6,minHeight:40,minWidth:40,padding:"0 11px",borderRadius:12,border:"1px solid "+(editGeoOn?"var(--accent-text)":BORD),background:editGeoOn?"rgba(99,102,241,0.2)":"var(--tint)",color:"var(--text2)",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit",flexShrink:0}},React.createElement(Icon,{name:editGeoOn?"check":"crop",size:16}),React.createElement("span",{className:editGeoOn?undefined:"lx-hide-xs"},editGeoOn?"Done":"Crop")),
+          React.createElement("button",{onClick:()=>{ setEditViewMode(null); setEditQuadMode(false); setEditGeoOn(v=>!v); },"aria-label":editGeoOn?"Done framing":"Crop & Straighten",title:"Crop & Straighten",style:{display:"flex",alignItems:"center",justifyContent:"center",gap:6,minHeight:40,minWidth:40,padding:"0 11px",borderRadius:12,border:"1px solid "+(editGeoOn?"var(--accent-text)":BORD),background:editGeoOn?"rgba(99,102,241,0.2)":"var(--tint)",color:"var(--text2)",fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit",flexShrink:0}},React.createElement(Icon,{name:editGeoOn?"check":"crop",size:16}),React.createElement("span",{className:editGeoOn?undefined:"lx-hide-xs"},editGeoOn?"Done":"Crop")),
           // View switch: below the photo, beside Crop (on the photo it hid the
           // subject). Theme-coloured track, accent pill on the view shown.
           !editGeoOn&&(function(){
@@ -28090,7 +28208,8 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
               seg("original","Original",!!editOrigThumb),seg("corrected","Correction",!!editCorrectedThumb),seg(null,"HDR",true));
           })(),
           editGeoOn&&React.createElement("button",{onClick:resetFraming,style:{padding:"7px 12px",borderRadius:10,border:"1px solid "+BORD,background:"transparent",color:"var(--muted)",fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}},"Reset"),
-          editGeoOn&&React.createElement("span",{style:{fontSize:12,color:"var(--muted2)"}},"Drag box to crop · ⟲ rotate · \u2195\uFE0E\u2194\uFE0E perspective")
+          editGeoOn&&React.createElement("button",{onClick:()=>{ if(!editQuadMode&&isIdentityQuad(editQuad)) setEditQuad(QUAD_IDENTITY.slice()); setEditQuadMode(m=>!m); },"aria-pressed":editQuadMode,style:{padding:"7px 12px",borderRadius:10,border:"1px solid "+(editQuadMode?"var(--accent)":BORD),background:editQuadMode?"var(--accent)":"transparent",color:editQuadMode?"#fff":"var(--text2)",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}},editQuadMode?"Corners \u2713":"Corners"),
+          editGeoOn&&React.createElement("span",{style:{fontSize:12,color:"var(--muted2)"}},editQuadMode?"Drag the 4 dots onto corners that should be square":"Drag box to crop · ⟲ rotate · \u2195\uFE0E\u2194\uFE0E tilt")
         ),
         // Full breakdown of every correction actually applied to this photo
         // -- previously the only feedback here was the tiny "Auto: Food"
@@ -28153,8 +28272,8 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
                   React.createElement(AdjBars,{items:applied.map(a=>({id:a.id,label:a.label,color:a.color,value:adj[a.id]}))})
                 )
               : React.createElement("div",{style:{fontSize:12,color:"var(--muted2)"}},"No adjustments applied"),
-            !isOriginal&&(()=>{ const rr=editViewMode===null?editRot:(adj.rotation||0), pp=editViewMode===null?editPersp:(adj.perspective||0), ph=editViewMode===null?editPerspH:(adj.perspectiveH||0); if(!rr&&!pp&&!ph) return null;
-              return React.createElement("div",{style:{display:"flex",alignItems:"center",gap:6,fontSize:12,fontWeight:600,color:"var(--text2)"}},React.createElement(Icon,{name:"crop",size:14}),"Framing: "+[rr?"straightened "+Math.abs(Math.round(rr*10)/10)+"°":null,pp?"upright verticals":null,ph?"side angle corrected":null].filter(Boolean).join(", ")); })(),
+            !isOriginal&&(()=>{ const rr=editViewMode===null?editRot:(adj.rotation||0), pp=editViewMode===null?editPersp:(adj.perspective||0), ph=editViewMode===null?editPerspH:(adj.perspectiveH||0); if(!rr&&!pp&&!ph&&(editViewMode===null?isIdentityQuad(editQuad):isIdentityQuad(adj.quad))) return null;
+              return React.createElement("div",{style:{display:"flex",alignItems:"center",gap:6,fontSize:12,fontWeight:600,color:"var(--text2)"}},React.createElement(Icon,{name:"crop",size:14}),"Framing: "+[rr?"straightened "+Math.abs(Math.round(rr*10)/10)+"°":null,pp?"upright verticals":null,ph?"side angle corrected":null,(editViewMode===null?!isIdentityQuad(editQuad):!isIdentityQuad(adj.quad))?"corners stretched":null].filter(Boolean).join(", ")); })(),
             shown.qaFlags&&shown.qaFlags.length>0&&React.createElement("div",{style:{fontSize:12,color:ink("#f59e0b")}},"QA flags: "+shown.qaFlags.join(", ")),
             shown.cullFlags&&shown.cullFlags.length>0&&React.createElement("div",{style:{fontSize:12,color:ink("#ef4444")}},"Quality flags: "+shown.cullFlags.join(", "))
           );
@@ -28901,7 +29020,7 @@ function CollageAgent({ initialOrder, files, onClose, onShareCollage }) {
 // crop box/handles to frame the shot, the pill below it to straighten, and
 // the pill above it for perspective -- replaces the old Rotation/Perspective
 // slider chips so these are edited on the photo itself, not a separate control.
-function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspective,perspectiveH=0,onPerspectiveH,hidden}){
+function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspective,perspectiveH=0,onPerspectiveH,quadMode=false,quad,onQuad,hidden}){
   const wrapRef = useRef(null);
   const dragRef = useRef(null);
   // Which guide set to draw: null (idle: faint rule-of-thirds in the crop
@@ -28939,6 +29058,16 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
       onPerspective(val);
       return;
     }
+    if (d.type.charAt(0) === "q" && d.type.length === 2) {
+      // Moves by the finger's travel (not to the finger's position): the
+      // touch target can sit off the exact point near the photo's edges.
+      const k = +d.type.charAt(1), r = d.rect, q0 = (isIdentityQuad(d.startQuad) ? QUAD_IDENTITY : d.startQuad);
+      const q = q0.slice();
+      q[k * 2] = Math.max(0, Math.min(1, q0[k * 2] + (e.clientX - d.startClientX) / r.width));
+      q[k * 2 + 1] = Math.max(0, Math.min(1, q0[k * 2 + 1] + (e.clientY - d.startClientY) / r.height));
+      onQuad && onQuad(q);
+      return;
+    }
     if (d.type === "perspectiveH") {
       const val = Math.max(-100, Math.min(100, Math.round(d.startVal + (e.clientX - d.startClientX) / 2)));
       onPerspectiveH && onPerspectiveH(val);
@@ -28961,7 +29090,7 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
       if (d.type.includes("b")) { h = Math.max(MIN, Math.min(1 - sc.y, sc.h + dy)); }
     }
     setCrop({x,y,w,h});
-  },[onRotation,onPerspective,onPerspectiveH,setCrop]);
+  },[onRotation,onPerspective,onPerspectiveH,onQuad,setCrop]);
 
   const onUp = useCallback(()=>{ if (dragRef.current) { dragRef.current = null; setGuide(null); } },[]);
 
@@ -28978,7 +29107,7 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
       type, rect,
       startClientX: e.clientX, startClientY: e.clientY,
       startNX: (e.clientX-rect.left)/rect.width, startNY: (e.clientY-rect.top)/rect.height,
-      startCrop: crop, startVal: type==="rotate" ? rotation : type==="perspectiveH" ? perspectiveH : perspective,
+      startCrop: crop, startQuad: quad, startVal: type==="rotate" ? rotation : type==="perspectiveH" ? perspectiveH : perspective,
     };
     clearTimeout(fadeRef.current);
     setGuide(type==="rotate"||type==="perspective"||type==="perspectiveH" ? "level" : "crop");
@@ -28998,6 +29127,27 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
   // Enhanced snapshot -- they edit the live adj state, which isn't what's
   // currently on screen in that mode.
   if (hidden) return null;
+  if (quadMode) {
+    // Corners mode: four dots on the (unwarped) photo, joined by an outline.
+    const q = isIdentityQuad(quad) ? QUAD_IDENTITY : quad;
+    const pts = [0, 1, 2, 3].map(k => [q[k * 2] * 100, q[k * 2 + 1] * 100]);
+    const names = ["Top-left", "Top-right", "Bottom-right", "Bottom-left"];
+    return React.createElement("div",{ref:wrapRef,style:{position:"absolute",inset:0,pointerEvents:"none"}},
+      React.createElement("svg",{viewBox:"0 0 100 100",preserveAspectRatio:"none","aria-hidden":true,style:{position:"absolute",inset:0,width:"100%",height:"100%",overflow:"visible"}},
+        React.createElement("polygon",{points:pts.map(p=>p.join(",")).join(" "),fill:"rgba(250,204,21,0.10)",stroke:"#facc15",strokeWidth:0.6,vectorEffect:"non-scaling-stroke",style:{strokeWidth:2}}),
+        [[0,1],[1,2],[2,3],[3,0]].map(([a,b])=>React.createElement("line",{key:a+"-"+b,x1:(pts[a][0]*2+pts[b][0])/3,y1:(pts[a][1]*2+pts[b][1])/3,x2:(pts[a][0]+pts[b][0]*2)/3,y2:(pts[a][1]+pts[b][1]*2)/3,stroke:"rgba(250,204,21,0.45)",vectorEffect:"non-scaling-stroke",style:{strokeWidth:1,strokeDasharray:"3 3"}}))),
+      pts.map(([x,y],k)=>React.createElement("div",{key:k,role:"slider","aria-label":names[k]+" corner","aria-valuetext":Math.round(x)+"%, "+Math.round(y)+"%",tabIndex:0,
+        onKeyDown:e=>{ const dx=e.key==="ArrowRight"?0.005:e.key==="ArrowLeft"?-0.005:0, dy=e.key==="ArrowDown"?0.005:e.key==="ArrowUp"?-0.005:0; if(!dx&&!dy) return; e.preventDefault(); const nq=q.slice(); nq[k*2]=Math.max(0,Math.min(1,nq[k*2]+dx)); nq[k*2+1]=Math.max(0,Math.min(1,nq[k*2+1]+dy)); onQuad&&onQuad(nq); },
+        onPointerDown:startDrag("q"+k),
+        // 48px touch target kept fully inside the photo (corners sit on the
+        // rounded, clipped edge); the yellow ring marks the exact point.
+        style:{position:"absolute",left:"clamp(0px, calc("+x+"% - 24px), calc(100% - 48px))",top:"clamp(0px, calc("+y+"% - 24px), calc(100% - 48px))",width:48,height:48,cursor:"move",touchAction:"none",pointerEvents:"auto",zIndex:6}},
+        React.createElement("div",{style:{position:"absolute",left:"calc("+x+"% - "+0+"px)",top:0,width:0,height:0}}))),
+      pts.map(([x,y],k)=>React.createElement("div",{key:"ring"+k,"aria-hidden":true,style:{position:"absolute",left:x+"%",top:y+"%",width:28,height:28,marginLeft:-14,marginTop:-14,borderRadius:"50%",background:"rgba(250,204,21,0.30)",border:"2.5px solid #facc15",boxShadow:"0 0 0 1.5px rgba(0,0,0,0.45)",pointerEvents:"none",zIndex:5}},
+        React.createElement("div",{style:{position:"absolute",left:"50%",top:"50%",width:6,height:6,margin:"-3px 0 0 -3px",borderRadius:"50%",background:"#facc15"}}))),
+      // Small corner tabs showing which touch area moves which corner.
+      pts.map(([x,y],k)=>React.createElement("div",{key:"tab"+k,"aria-hidden":true,style:{position:"absolute",left:"clamp(4px, calc("+x+"% - 10px), calc(100% - 24px))",top:"clamp(4px, calc("+y+"% - 10px), calc(100% - 24px))",width:20,height:20,borderRadius:6,border:"2px dashed rgba(250,204,21,0.9)",pointerEvents:"none",zIndex:5}})));
+  }
   // Guide lines. Each is a 1px white line with a dark hairline shadow so it
   // stays visible on both bright skies and dark shadows.
   const line = (key, vertical, pos, from, len, alpha, dash) => React.createElement("div",{key,"aria-hidden":true,style: vertical
@@ -29052,8 +29202,8 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
         style:{position:"absolute",...pos,padding:vertical?"8px 6px":"4px 10px",borderRadius:12,background:v?"rgba(165,180,252,0.95)":"rgba(148,163,184,0.92)",color:"#0f172a",fontSize:10,fontWeight:800,cursor:vertical?"ns-resize":"ew-resize",pointerEvents:"auto",touchAction:"none",whiteSpace:"nowrap",userSelect:"none",display:"flex",flexDirection:vertical?"column":"row",alignItems:"center",gap:vertical?2:4,lineHeight:1}},
         React.createElement("span",{style:{fontSize:12}},ic+"\uFE0E"),(v>0?"+":"")+v);
       return [
-        pill("perspective",perspective,"\u2195","Up/down perspective",{left:right+"%",top:(top+crop.h*30)+"%",transform:"translate(-130%,-50%)"},true),
-        onPerspectiveH&&pill("perspectiveH",perspectiveH,"\u2194","Left/right perspective",{left:cx+"%",top:top+"%",transform:"translate(-50%,30%)"},false),
+        pill("perspective",perspective,"\u2195","Tilt up/down",{left:right+"%",top:(top+crop.h*30)+"%",transform:"translate(-130%,-50%)"},true),
+        onPerspectiveH&&pill("perspectiveH",perspectiveH,"\u2194","Tilt left/right",{left:cx+"%",top:top+"%",transform:"translate(-50%,30%)"},false),
       ];
     })()
   );
