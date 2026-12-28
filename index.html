@@ -24737,6 +24737,10 @@ if (!document.getElementById("lensai-css")) {
     // iPhone home-screen app bug workaround (see _fixStandaloneViewport):
     // stretch the app and full-screen overlays down to the real screen edge.
     "html.lx-vgap,html.lx-vgap body{overflow:hidden}",
+    // While Batch (a full-screen page) is open, the page's base colour --
+    // all iOS paints in the strip Home Screen apps can leave below the
+    // viewport -- matches the Batch page, so that strip blends in.
+    "html.lx-batch-open,html.lx-batch-open body{background:var(--sheet)!important}",
     "html.lx-vgap #root{height:calc(100% + var(--vgap))}",
     "html.lx-vgap [style*='position: fixed'][style*='inset: 0px']{bottom:calc(-1 * var(--vgap))!important}",
     // Short phones: drop the step strip so everything still fits.
@@ -25059,7 +25063,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.25.0";
+const APP_VERSION = "2.25.1";
 const APP_BUILD = "2026-12-28 09:25";
 
 function App() {
@@ -26658,6 +26662,7 @@ function TileImg({ src, style, onClick, title }) {
 
 function BatchAgent({onClose,onCloseApp,initialGoals}){
   const fileInputRef=useRef(null);
+  useEffect(()=>{ const r=document.documentElement; r.classList.add("lx-batch-open"); return ()=>r.classList.remove("lx-batch-open"); },[]);
   // Save size for batch Download/Save (same setting as the Export sheet's
   // size + "use for Batch"). Smaller sizes are processed at that size, so
   // they save several times faster than full-size big photos.
@@ -27614,6 +27619,11 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
         // the unsaved photos pass PENDING_CAP -- they sit in memory until
         // saved, and the iPhone kills the app at ~1.5GB.
         const PENDING_CAP=250*1024*1024;
+        // Warm the helper workers first: a fresh worker runs the pixel code
+        // un-optimised until its JIT kicks in, which made the first one or
+        // two 48MP photos of a queue ~2x slower than the rest on an iPhone.
+        // The warm-up is a few small throwaway renders (~1s).
+        try { await warmPreviewPool(); } catch (e) {}
         const q={pending:[],bytes:0,saved:0,prepared:0,total:usable.length,doneAll:false,stop:false,sharing:false,paused:false,wake:null};
         saveQueueRef.current=q;
         const show=()=>setSaveReady({ready:q.pending.length,saved:q.saved,prepared:q.prepared,total:q.total,doneAll:q.doneAll,sharing:q.sharing,paused:q.paused});
