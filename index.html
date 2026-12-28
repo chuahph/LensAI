@@ -21219,8 +21219,20 @@ async function sceneVisionAgent(imageData, waitMs) {
   const IW = input.width, IH = input.height;
   const A = IW * IH;
   const people = dets.filter(d => d.class === "person" && d.score >= 0.5)
-    .map(d => ({ area: d.bbox[2] * d.bbox[3] / A, score: d.score, cx: (d.bbox[0] + d.bbox[2] / 2) / IW }));
+    .map(d => {
+      const area = d.bbox[2] * d.bbox[3] / A, cx = (d.bbox[0] + d.bbox[2] / 2) / IW;
+      // A passer-by cut off in a bottom corner (touching the bottom edge and
+      // a side edge, centred in the outer quarter) isn't the subject even
+      // when their box is large -- e.g. someone stepping into a temple shot.
+      // Off-centre portraits on the thirds (cx ~0.33/0.67) still count, and
+      // anyone filling >30% of the frame always does.
+      const tSide = d.bbox[0] < 0.02 * IW || d.bbox[0] + d.bbox[2] > 0.98 * IW;
+      const tBottom = d.bbox[1] + d.bbox[3] > 0.98 * IH;
+      const edgeCut = tSide && tBottom && (cx < 0.25 || cx > 0.75) && area < 0.3;
+      return { area, score: d.score, cx, edgeCut };
+    });
   const pBig = people.reduce((m, p) => Math.max(m, p.area), 0);
+  const pSubj = people.reduce((m, p) => p.edgeCut ? m : Math.max(m, p.area), 0);
   const pSum = people.reduce((m, p) => m + p.area, 0);
   const nPeople = people.filter(p => p.area >= 0.012).length;
   const anyPerson = dets.some(d => d.class === "person" && d.score >= 0.3);
@@ -21241,7 +21253,7 @@ async function sceneVisionAgent(imageData, waitMs) {
     if (VISION_FOOD.indexOf(n) !== -1) grp.food += p.probability;
   });
   const v = {
-    nPeople, pBig: +pBig.toFixed(3), pSum: +pSum.toFixed(3), anyPerson,
+    nPeople, pBig: +pBig.toFixed(3), pSubj: +pSubj.toFixed(3), pSum: +pSum.toFixed(3), anyPerson,
     food: +(Math.min(1, food) + Math.min(0.5, table) + grp.food).toFixed(3),
     land: +(grp.land + Math.min(0.8, wild)).toFixed(3), build: +grp.build.toFixed(3), vehicle: +Math.min(1, vehicle).toFixed(3),
     top: preds.slice(0, 3).map(p => p.className.split(",")[0]),
@@ -21259,16 +21271,20 @@ function applyVisionToStats(stats, v) {
   const s = { ...stats, vision: v, sceneHeuristic: stats.scene };
   // People: trust the detector. A person box of a few % of the frame is a
   // real subject; none at all means skin-coloured pixels were something else.
-  if (v.pBig >= 0.03) { s.hasFace = true; s.hasBigFace = v.pBig >= 0.1 && v.nPeople <= 2; s.skinClusters = Math.max(1, v.nPeople); }
+  // pSubj: the largest person who is a subject (not an edge-clipped passer-by).
+  const pS = v.pSubj != null ? v.pSubj : v.pBig;
+  if (v.pBig >= 0.03) { s.hasFace = true; s.hasBigFace = pS >= 0.1 && v.nPeople <= 2; s.skinClusters = Math.max(1, v.nPeople); }
   else if (!v.anyPerson) { s.hasFace = false; s.hasBigFace = false; s.skinClusters = 0; }
   // A dark frame is a night scene unless a person fills a good part of it
   // (a low-key portrait against a dark backdrop).
-  if (s.isNight && v.pBig < 0.1) { s.scene = "night"; return s; }
+  if (s.isNight && pS < 0.1) { s.scene = "night"; return s; }
   const sc = stats.sceneScore || {};
   let scene;
-  if (v.nPeople >= 2 && v.pSum >= 0.06) scene = "people";
-  else if (v.pBig >= 0.1) scene = "portrait";
-  else if (v.pBig >= 0.025) scene = "people";
+  const edgeOnly = pS < v.pBig;   // the biggest person is an edge passer-by
+  const pSumS = edgeOnly ? Math.max(0, v.pSum - v.pBig) : v.pSum;
+  if (v.nPeople >= 2 && pSumS >= 0.06) scene = "people";
+  else if (pS >= 0.1) scene = "portrait";
+  else if (pS >= 0.025) scene = "people";
   else if ((v.food >= 0.45 && v.food > v.land + 0.1) || (v.food >= 0.25 && !stats.hasSky && v.land < 0.15 && v.build < 0.2)) scene = "food";
   else if (v.land >= 0.12 && v.land >= v.build) scene = "nature";
   else if ((v.build >= 0.15 && (stats.isStructured || v.build >= 0.35)) || v.vehicle >= 0.3) scene = "urban";
@@ -25092,7 +25108,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.26.1";
+const APP_VERSION = "2.26.2";
 const APP_BUILD = "2026-12-28 16:48";
 
 function App() {
