@@ -25144,8 +25144,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.27.0";
-const APP_BUILD = "2026-12-28 18:02";
+const APP_VERSION = "2.27.1";
+const APP_BUILD = "2026-12-28 19:40";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -28090,7 +28090,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
               seg("original","Original",!!editOrigThumb),seg("corrected","Correction",!!editCorrectedThumb),seg(null,"HDR",true));
           })(),
           editGeoOn&&React.createElement("button",{onClick:resetFraming,style:{padding:"7px 12px",borderRadius:10,border:"1px solid "+BORD,background:"transparent",color:"var(--muted)",fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}},"Reset"),
-          editGeoOn&&React.createElement("span",{style:{fontSize:12,color:"var(--muted2)"}},"Drag box to crop · ⟲ rotate · ↕ ↔ perspective")
+          editGeoOn&&React.createElement("span",{style:{fontSize:12,color:"var(--muted2)"}},"Drag box to crop · ⟲ rotate · \u2195\uFE0E\u2194\uFE0E perspective")
         ),
         // Full breakdown of every correction actually applied to this photo
         // -- previously the only feedback here was the tiny "Auto: Food"
@@ -28934,7 +28934,8 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
       return;
     }
     if (d.type === "perspective") {
-      const val = Math.max(-100, Math.min(100, Math.round(d.startVal + (e.clientX - d.startClientX) / 2)));
+      // Up/down keystone: its pill sits on the right edge and drags vertically.
+      const val = Math.max(-100, Math.min(100, Math.round(d.startVal + (e.clientY - d.startClientY) / 2)));
       onPerspective(val);
       return;
     }
@@ -29040,14 +29041,21 @@ function TransformOverlay({crop,setCrop,rotation,onRotation,perspective,onPerspe
         padding:"4px 10px",borderRadius:12,background:"rgba(165,243,252,0.92)",color:"#0c4a6e",fontSize:10,
         fontWeight:800,cursor:"ew-resize",pointerEvents:"auto",touchAction:"none",whiteSpace:"nowrap",userSelect:"none"}
     },"⟲ "+(rotation>0?"+":"")+rotation+"°"),
-    // Two keystone pills side by side at the top of the crop box, each
-    // dragged left/right: ↕ corrects up/down tilt (converging verticals),
-    // ↔ corrects shooting a facade from one side.
-    React.createElement("div",{style:{position:"absolute",left:cx+"%",top:top+"%",transform:"translate(-50%,30%)",display:"flex",gap:6,pointerEvents:"none"}},
-      [["perspective",perspective,"\u2195","Up/down perspective"],["perspectiveH",perspectiveH,"\u2194","Left/right perspective"]].filter(([t])=>t!=="perspectiveH"||onPerspectiveH).map(([t,v,ic,lab])=>React.createElement("div",{key:t,role:"slider","aria-label":lab,"aria-valuemin":-100,"aria-valuemax":100,"aria-valuenow":v,tabIndex:0,
-        onKeyDown:e=>{ const step=e.key==="ArrowRight"?2:e.key==="ArrowLeft"?-2:0; if(!step) return; e.preventDefault(); const nv=Math.max(-100,Math.min(100,v+step)); if(t==="perspective") onPerspective(nv); else onPerspectiveH(nv); },
+    // Keystone pills, each placed where its correction acts and dragged in
+    // that direction: ↕ (up/down tilt, converging verticals) on the right
+    // edge, dragged up/down; ↔ (facade shot from one side) at the top,
+    // dragged left/right. U+FE0E keeps iOS from drawing the arrows as emoji.
+    (()=>{
+      const pill=(t,v,ic,lab,pos,vertical)=>React.createElement("div",{key:t,role:"slider","aria-label":lab,"aria-orientation":vertical?"vertical":"horizontal","aria-valuemin":-100,"aria-valuemax":100,"aria-valuenow":v,tabIndex:0,
+        onKeyDown:e=>{ const k=e.key; const step=vertical?(k==="ArrowDown"?2:k==="ArrowUp"?-2:0):(k==="ArrowRight"?2:k==="ArrowLeft"?-2:0); if(!step) return; e.preventDefault(); const nv=Math.max(-100,Math.min(100,v+step)); if(t==="perspective") onPerspective(nv); else onPerspectiveH(nv); },
         onPointerDown:startDrag(t),
-        style:{padding:"4px 10px",borderRadius:12,background:v?"rgba(165,180,252,0.95)":"rgba(148,163,184,0.92)",color:"#0f172a",fontSize:10,fontWeight:800,cursor:"ew-resize",pointerEvents:"auto",touchAction:"none",whiteSpace:"nowrap",userSelect:"none"}},ic+" "+(v>0?"+":"")+v)))
+        style:{position:"absolute",...pos,padding:vertical?"8px 6px":"4px 10px",borderRadius:12,background:v?"rgba(165,180,252,0.95)":"rgba(148,163,184,0.92)",color:"#0f172a",fontSize:10,fontWeight:800,cursor:vertical?"ns-resize":"ew-resize",pointerEvents:"auto",touchAction:"none",whiteSpace:"nowrap",userSelect:"none",display:"flex",flexDirection:vertical?"column":"row",alignItems:"center",gap:vertical?2:4,lineHeight:1}},
+        React.createElement("span",{style:{fontSize:12}},ic+"\uFE0E"),(v>0?"+":"")+v);
+      return [
+        pill("perspective",perspective,"\u2195","Up/down perspective",{left:right+"%",top:(top+crop.h*30)+"%",transform:"translate(-130%,-50%)"},true),
+        onPerspectiveH&&pill("perspectiveH",perspectiveH,"\u2194","Left/right perspective",{left:cx+"%",top:top+"%",transform:"translate(-50%,30%)"},false),
+      ];
+    })()
   );
 }
 
