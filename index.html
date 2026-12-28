@@ -23381,6 +23381,13 @@ function _getPreviewPool() {
   }
   return _previewPool;
 }
+let _poolNeedsRetire = false;
+function _retirePreviewPool() {
+  _poolNeedsRetire = false;
+  try { _previewPool && _previewPool.close(); } catch (e) {}
+  _previewPool = null; _previewWarm = null;
+  if (_previewPoolIdle) { clearTimeout(_previewPoolIdle); _previewPoolIdle = null; }
+}
 function _parkPreviewPool() {
   // Free the workers after a few minutes of no preview work.
   if (_previewPoolIdle) clearTimeout(_previewPoolIdle);
@@ -23569,7 +23576,7 @@ async function processPixelsBanded(src, adj, imgStats) {
 // a 24/48MP batch export finishing and the iPhone tab being killed.
 // Dehaze needs a whole-image scan first, so callers use the regular path
 // for it (it's only on when the user sets the slider).
-async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim) {
+async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim, opts) {
   const FULL_MAX = 12000;
   let w = image.width, h = image.height;
   if (w > FULL_MAX) { h = Math.round(h * FULL_MAX / w); w = FULL_MAX; }
@@ -23622,7 +23629,10 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim) {
   // thread never waits on the helper, so it cannot be slower than main
   // alone (v2.22.3 handed every 48MP strip to 3 workers and saves got ~2x
   // slower on a real iPhone).
-  const hybrid = (big || (typeof window !== "undefined" && window.__lxForceHybrid)) && !!_getPreviewPool();
+  // Not from the editor (opts.noHelper): the editor already holds several
+  // copies of the photo, and a 48MP Save there with the helper got the page
+  // killed on an iPhone -- it keeps the proven single-core path.
+  const hybrid = !(opts && opts.noHelper) && (big || (typeof window !== "undefined" && window.__lxForceHybrid)) && !!_getPreviewPool();
   const pool = hybrid ? _getPreviewPool() : big ? null : _getPreviewPool();
   const lanes = pool ? 2 : 1;
   _lastSaveTiming.cores = lanes; _lastSaveTiming.split = null;
@@ -23690,7 +23700,18 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim) {
         writeStrip(j, out);
       }
     }
-  } finally { if (pool) _parkPreviewPool(); }
+  } finally {
+    if (pool && hybrid && big) {
+      // A worker's heap grows to fit the full-width strips of a 48MP photo
+      // and keeps that memory while the pool idles (5 minutes). On an
+      // iPhone, carrying ~120MB extra into the next edit got the page
+      // killed, so retire the pool -- right away, or (batch save queue,
+      // opts.keepPool) once the whole queue is done, so the helper stays
+      // warm between photos.
+      if (opts && opts.keepPool) { _poolNeedsRetire = true; _parkPreviewPool(); }
+      else _retirePreviewPool();
+    } else if (pool) _parkPreviewPool();
+  }
   _releasePixelScratch();
   return applyGeometryToCanvas(cv, { rotation: adj.rotation, perspective: adj.perspective, crop });
 }
@@ -23916,7 +23937,7 @@ async function exportOrganizeAgent(results, files, onProgress, asFiles) {
     if (_isMobileDevice() && variants.length === 1) {
       const r = variants[0];
       const tR = performance.now(), mp = image.width * image.height / 1e6;
-      const outCv = await renderCanvasLeanFromBitmap(image, r.adj, r.stats, r.crop, zipPrefs.maxDim);
+      const outCv = await renderCanvasLeanFromBitmap(image, r.adj, r.stats, r.crop, zipPrefs.maxDim, { keepPool: true });
       _trace({ step: "encode", out: outCv.width + "x" + outCv.height });
       const tE = performance.now();
       const enc = await encodeCanvas(outCv, zipPrefs);
@@ -25030,8 +25051,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.24.0";
-const APP_BUILD = "2026-12-28 07:34";
+const APP_VERSION = "2.24.1";
+const APP_BUILD = "2026-12-28 08:30";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -25600,7 +25621,7 @@ function App() {
         // Strip-by-strip in one full-size canvas, 2 strips at a time on the
         // warm worker pool -- multi-core at every size (48MP included) with
         // the low-memory footprint; Dehaze included.
-        exportCv = await renderCanvasLeanFromBitmap(await decodeAgent(srcFileRef.current), exportAdj, srcStats, null, (prefs || DEFAULT_EXPORT).maxDim);
+        exportCv = await renderCanvasLeanFromBitmap(await decodeAgent(srcFileRef.current), exportAdj, srcStats, null, (prefs || DEFAULT_EXPORT).maxDim, { noHelper: true });
         await new Promise(r=>setTimeout(r,0));
       } else {
       let srcData, freshDecode = true;
@@ -27605,6 +27626,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
           q.prepared+=group.length; show();
         }
         q.doneAll=true; show();
+        if(_poolNeedsRetire) _retirePreviewPool();
         _trace({ step: "waiting for Save tap", ready: q.pending.length });
         while(!q.stop&&q.pending.length) await nap();
         saveQueueRef.current=null; setSaveReady(null);
@@ -27625,6 +27647,7 @@ function BatchAgent({onClose,onCloseApp,initialGoals}){
         // next one's renders compete with it for memory.
         if(k<parts.length-1) await new Promise(r=>setTimeout(r,1500));
       }
+      if(_poolNeedsRetire) _retirePreviewPool();
     } catch (err) {
       // Same fix as downloadOne/saveImg -- a failed full-res render
       // partway through the zip (one bad file, a huge-canvas allocation
