@@ -23763,7 +23763,7 @@ async function renderCanvasLeanFromBitmap(image, adj, stats, crop, maxDim, opts)
     } else if (pool) _parkPreviewPool();
   }
   _releasePixelScratch();
-  return applyGeometryToCanvas(cv, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, quad: adj.quad, crop });
+  return applyGeometryToCanvas(cv, { rotation: adj.rotation, perspective: adj.perspective, perspectiveH: adj.perspectiveH, quad: adj.quad, crop, consumeSrc: true });
 }
 
 // Low-memory AND multi-core full-res render for phones (single-photo Save):
@@ -24065,6 +24065,34 @@ function tiltQuad(v, vh) {
 }
 function applyPerspective(src, w, h, perspectiveValue, dstCanvas, perspectiveH) {
   if (!perspectiveValue && !perspectiveH) return src;
+  // Fast exact path for a tilt on ONE axis (what auto-straighten produces):
+  // a symmetric trapezoid keeps rows (or columns) straight, so each output
+  // row comes from a single source row, just scaled -- draw thin strips with
+  // the true projective row spacing instead of the triangle mesh (~3x faster
+  // at 48MP, same result within a pixel).
+  // (Rows only: column strips measured slower than the mesh at 48MP.)
+  if (perspectiveValue && !perspectiveH) {
+    const vert = true;
+    const map = _quadMap(tiltQuad(perspectiveValue || 0, perspectiveH || 0), w, h);
+    const dst = dstCanvas || (() => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; })();
+    const ctx = dst.getContext("2d");
+    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, w, h);
+    const L = vert ? h : w, N = Math.min(L, Math.max(240, Math.ceil(L / 4)));
+    for (let i = 0; i < N; i++) {
+      const t0 = i / N, t1 = (i + 1) / N, tm = (t0 + t1) / 2;
+      if (vert) {
+        const y0 = map(0, t0)[1], y1 = map(0, t1)[1], xl = map(0, tm)[0], xr = map(1, tm)[0];
+        const dy = i * h / N;
+        ctx.drawImage(src, xl, y0, Math.max(0.01, xr - xl), Math.max(0.01, y1 - y0), 0, dy, w, h / N + 0.75);
+      } else {
+        const x0 = map(t0, 0)[0], x1 = map(t1, 0)[0], yt = map(tm, 0)[1], yb = map(tm, 1)[1];
+        const dx = i * w / N;
+        ctx.drawImage(src, x0, yt, Math.max(0.01, x1 - x0), Math.max(0.01, yb - yt), dx, 0, w / N + 0.75, h);
+      }
+    }
+    ctx.restore();
+    return dst;
+  }
   return applyQuadWarp(src, w, h, tiltQuad(perspectiveValue || 0, perspectiveH || 0), dstCanvas);
 }
 function _applyPerspectiveStrips(src, w, h, perspectiveValue, dstCanvas, perspectiveH) {
@@ -24233,25 +24261,30 @@ function applyGeometryToCanvas(srcCv, geo) {
   const rotation = geo.rotation || 0, perspective = geo.perspective || 0, perspectiveH = geo.perspectiveH || 0, crop = geo.crop;
   const w = srcCv.width, h = srcCv.height;
   let cv = srcCv;
-  if (!isIdentityQuad(geo.quad)) cv = applyQuadWarp(cv, w, h, geo.quad);
+  // geo.consumeSrc: the caller won't use srcCv again (phone full-res saves),
+  // so its pixels are released as soon as the first warped copy exists
+  // instead of staying allocated through the encode (~200MB at 49MP).
+  const consumed = () => { if (geo.consumeSrc && cv !== srcCv && srcCv.width) { srcCv.width = 0; srcCv.height = 0; } };
+  if (!isIdentityQuad(geo.quad)) { cv = applyQuadWarp(cv, w, h, geo.quad); consumed(); }
   if (perspective || perspectiveH) {
     const p = document.createElement("canvas"); p.width = w; p.height = h;
     const prev = cv;
     cv = applyPerspective(cv, w, h, perspective, p, perspectiveH);
     if (prev !== srcCv && prev !== cv) _freeCanvas(prev);
+    consumed();
   }
   if (rotation) {
     const r = document.createElement("canvas"); r.width = w; r.height = h;
     applyRotation(r.getContext("2d"), cv, w, h, rotation);
     if (cv !== srcCv) _freeCanvas(cv);
-    cv = r;
+    cv = r; consumed();
   }
   if (crop && (crop.x > 0 || crop.y > 0 || crop.w < 1 || crop.h < 1)) {
     const cw = Math.max(1, Math.round(crop.w * w)), ch = Math.max(1, Math.round(crop.h * h));
     const c = document.createElement("canvas"); c.width = cw; c.height = ch;
     c.getContext("2d").drawImage(cv, Math.round(crop.x * w), Math.round(crop.y * h), cw, ch, 0, 0, cw, ch);
     if (cv !== srcCv) _freeCanvas(cv);
-    cv = c;
+    cv = c; consumed();
   }
   return cv;
 }
@@ -25253,7 +25286,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.28.1";
+const APP_VERSION = "2.28.2";
 const APP_BUILD = "2026-12-31 22:15";
 
 function App() {
