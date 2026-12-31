@@ -24911,15 +24911,12 @@ if (!document.getElementById("lensai-css")) {
     "@media (prefers-reduced-motion:reduce){.lx-aurora i,.lx-ba .lx-win,.lx-ba .lx-win>svg,.lx-ba .lx-barw{animation:none!important}.lx-ba .lx-win,.lx-ba .lx-barw{transform:translateX(50%)}.lx-ba .lx-win>svg{transform:translateX(-50%)}}",
     // Anything covering the start screen (Batch, presets, menus) pauses it.
     ".lx-still .lx-aurora i,.lx-still .lx-ba .lx-win,.lx-still .lx-ba .lx-win>svg,.lx-still .lx-ba .lx-barw{animation-play-state:paused!important}",
-    // iPhone home-screen app bug workaround (see _fixStandaloneViewport):
-    // stretch the app and full-screen overlays down to the real screen edge.
-    "html.lx-vgap,html.lx-vgap body{overflow:hidden}",
+    // The page itself never scrolls -- every scrolling area is inside it.
+    "html,body{overflow:hidden}",
     // While Batch (a full-screen page) is open, the page's base colour --
     // all iOS paints in the strip Home Screen apps can leave below the
     // viewport -- matches the Batch page, so that strip blends in.
     "html.lx-batch-open,html.lx-batch-open body{background:var(--sheet)!important}",
-    "html.lx-vgap #root{height:calc(100% + var(--vgap))}",
-    "html.lx-vgap [style*='position: fixed'][style*='inset: 0px']{bottom:calc(-1 * var(--vgap))!important}",
     // Short phones: drop the step strip so everything still fits.
     "@media (max-height:700px){.lx-steps{display:none!important}.lx-home{gap:12px!important}}",
   ].join("");
@@ -24968,9 +24965,25 @@ function _fixStandaloneViewport() {
       const g = full - window.innerHeight;
       if (top > 0 && g > 0 && Math.abs(g - top) <= 3) gap = g;
     }
+    // Recorded for diagnosis only. Stretching the app by this gap (v2.22.2)
+    // made it taller than the screen, which an iPhone lets you scroll --
+    // the page could be dragged after Analyze/Enhance -- and it never
+    // removed the strip, so it is no longer applied.
     root.style.setProperty("--vgap", gap + "px");
-    root.classList.toggle("lx-vgap", gap > 0);
   } catch (e) {}
+}
+// Page scroll lock. iOS can still move the page itself (overflow:hidden on
+// html/body doesn't stop it there, and focusing or scrolling an element into
+// view shifts every ancestor), leaving the app dragged up with a gap below.
+// Nothing in LensAI needs the page itself to scroll, so snap it back -- except
+// while typing in a text field, where iOS shifts the page to keep it above
+// the keyboard.
+if (typeof window !== "undefined") {
+  const typing = () => { const a = document.activeElement; return !!a && (a.tagName === "TEXTAREA" || (a.tagName === "INPUT" && !/^(range|checkbox|radio|button|file)$/i.test(a.type)) || a.isContentEditable); };
+  const snap = () => { if ((window.scrollY || window.scrollX) && !typing()) window.scrollTo(0, 0); };
+  window.addEventListener("scroll", snap, { passive: true });
+  document.addEventListener("focusout", () => setTimeout(snap, 50));
+  if (window.visualViewport) window.visualViewport.addEventListener("resize", () => setTimeout(snap, 50));
 }
 if (typeof window !== "undefined") {
   const run = () => _fixStandaloneViewport();
@@ -25240,7 +25253,7 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.28.0";
+const APP_VERSION = "2.28.1";
 const APP_BUILD = "2026-12-28 20:02";
 
 function App() {
