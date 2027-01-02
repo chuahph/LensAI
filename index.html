@@ -25286,8 +25286,8 @@ if (typeof document !== "undefined") document.addEventListener("visibilitychange
   if (_traceJob && document.hidden) _trace({ hidden: true });
 });
 
-const APP_VERSION = "2.28.2";
-const APP_BUILD = "2027-01-01 00:16";
+const APP_VERSION = "2.28.3";
+const APP_BUILD = "2027-01-02 14:23";
 
 function App() {
   // Crash recorder (see _trace): what the app was doing when iOS killed it.
@@ -26598,6 +26598,30 @@ return (React.createElement("div",{role:"main",style:{display:"flex",flexDirecti
 // the photo(s) so the user can pick the Claude app (falls back to opening
 // claude.ai with the prompt prefilled). Paste reply: drops Claude's answer
 // from the clipboard into the caption box.
+// Claude reads photos at about 1600px on the long side, so it gets small
+// copies: up to CLAUDE_MAX_PHOTOS (its per-message limit) at ~0.3MB each,
+// instead of the full-size share files (~15MB each at 49MP) -- those were
+// capped at 4 so the share sheet wouldn't choke. Made in the background when
+// the share sheet opens; Ask Claude must call navigator.share inside the tap,
+// so it uses whatever copies are ready (else the full files, capped).
+const CLAUDE_MAX_PHOTOS = 20, CLAUDE_PHOTO_DIM = 1600;
+async function makeClaudeCopies(files) {
+  const out = [];
+  for (const f of (files || []).slice(0, CLAUDE_MAX_PHOTOS)) {
+    try {
+      let bm;
+      try { bm = await createImageBitmap(f, { resizeWidth: CLAUDE_PHOTO_DIM, resizeQuality: "high" }); } catch (e) { bm = await createImageBitmap(f); }
+      const k = Math.min(1, CLAUDE_PHOTO_DIM / Math.max(bm.width, bm.height));
+      const c = document.createElement("canvas"); c.width = Math.max(1, Math.round(bm.width * k)); c.height = Math.max(1, Math.round(bm.height * k));
+      c.getContext("2d").drawImage(bm, 0, 0, c.width, c.height);
+      if (bm.close) bm.close();
+      const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.85));
+      _freeCanvas(c);
+      out.push(blob ? new File([blob], (f.name || "photo.jpg").replace(/\.[^.]+$/, "") + "-claude.jpg", { type: "image/jpeg" }) : f);
+    } catch (e) { out.push(f); }
+  }
+  return out;
+}
 function useClaudeApp(setShareText, getFiles) {
   const openWeb = () => {
     const prompt = buildClaudeAppPrompt(ctxRef.current);
@@ -26605,15 +26629,27 @@ function useClaudeApp(setShareText, getFiles) {
     window.open("https://claude.ai/new?q=" + encodeURIComponent(prompt), "_blank"); setHint("web");
   };
   const ctxRef = useRef(null);
+  const copiesRef = useRef({ src: null, files: null, gen: 0 });
   const [hint, setHint] = useState(null);
-  const run = (ctx) => { ctxRef.current = ctx; };
-  const reset = () => { ctxRef.current = null; setHint(null); };
+  const srcFiles = () => { const f = getFiles ? getFiles() : null; return Array.isArray(f) ? f : f ? [f] : []; };
+  const prep = () => {
+    const src = srcFiles(), gen = ++copiesRef.current.gen;
+    copiesRef.current = { src, files: null, gen };
+    if (!src.length) return;
+    makeClaudeCopies(src).then(files => { if (copiesRef.current.gen === gen) copiesRef.current.files = files; }).catch(() => {});
+  };
+  const run = (ctx) => { ctxRef.current = ctx; prep(); };
+  const reset = () => { ctxRef.current = null; setHint(null); copiesRef.current = { src: null, files: null, gen: copiesRef.current.gen + 1 }; };
   const ask = () => {
-    const prompt = buildClaudeAppPrompt(ctxRef.current);
+    const src = srcFiles(), cp = copiesRef.current;
+    const ready = cp.files && cp.src && cp.src.length === src.length && cp.src.every((f, i) => f === src[i]);
+    // Full-size files are only a fallback while the small copies are still
+    // being made; keep that case to 4 as before.
+    const files = ready ? cp.files : src.slice(0, 4);
+    // The prompt counts exactly the photos sent.
+    const prompt = buildClaudeAppPrompt(ctxRef.current ? { ...ctxRef.current, photoCount: files.length || ctxRef.current.photoCount } : ctxRef.current);
     // Both calls start inside the tap (iOS needs the gesture for each).
     const copied = copyTextToClipboard(prompt);
-    let files = getFiles ? getFiles() : null;
-    files = (Array.isArray(files) ? files : files ? [files] : []).slice(0, 4);
     const canFiles = files.length && navigator.canShare && (() => { try { return navigator.canShare({ files }); } catch (e) { return false; } })();
     if (navigator.share) {
       navigator.share(canFiles ? { files, text: prompt } : { text: prompt })
